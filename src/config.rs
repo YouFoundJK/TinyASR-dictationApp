@@ -110,7 +110,7 @@ impl Default for Config {
         Self {
             hotkey_vk: DEFAULT_HOTKEY_VK,
             talk_mode: TalkMode::Hold,
-            lang_mode: "en".to_string(),
+            lang_mode: "auto".to_string(),
             lid_langs: Vec::new(),
             output_mode: OutputMode::AutoPaste,
             threads,
@@ -487,5 +487,10 @@ mod tests {
         assert_eq!(parse_vk("0x77").unwrap(), 0x77);
         assert_eq!(parse_vk("0X78").unwrap(), 0x78);
         assert_eq!(parse_vk("119").unwrap(), 119);
+    }
+
+    #[test]
+    fn default_lang_mode_is_auto() {
+        assert_eq!(Config::default().lang_mode, "auto");
     }
 }
