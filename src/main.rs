@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod bootstrap;
 mod config;
 mod engine;
 mod hotkey;
@@ -47,17 +48,21 @@ fn main() {
         return;
     }
 
-    let Some(models_dir) = config::resolve_models_dir() else {
+    let models_dir = bootstrap::ensure_models_dir();
+    if let Err(err) = bootstrap::bootstrap_models(&models_dir) {
         show_msg(
-            "TinyASR Dictate — Models Missing",
-            "Could not find silero_vad.onnx and a TinyASR .tzf model file (e.g., en-ru-uk.tzf).\n\nRun scripts\\download_models.ps1 to download them into the models\\ folder next to this executable.",
+            "TinyASR Dictate — Model Setup Failed",
+            &format!(
+                "{err}\n\nModels folder: {}",
+                models_dir.display()
+            ),
             MB_ICONERROR,
         );
         unsafe {
             CloseHandle(mutex);
         }
         return;
-    };
+    }
 
     let registry = match engine::ModelRegistry::scan(&models_dir) {
         Ok(r) => r,

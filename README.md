@@ -21,20 +21,19 @@ Ships configured for **English** out of the box, with dynamic support for **all 
 ## Quick Start
 
 1. Download **`tinyasr-dictate-win64.zip`** from the latest [Releases](https://github.com/YouFoundJK/TinyASR-dictationApp/releases) page and extract it.
-2. Run the download script to fetch **English (`en-ru-uk.tzf`)** and **Silero VAD (`silero_vad.onnx`)** into `models\`:
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File scripts\download_models.ps1
-   ```
-3. Launch `tinyasr-dictate.exe`. It sits quietly in the system tray.
-4. Hold **`F8`** to talk (release to transcribe). Right-click the tray icon and choose **Settings...** to change your hotkey, talk mode, language, or text output mode.
+2. Launch **`tinyasr-dictate.exe`** — English (`en-ru-uk.tzf`) and Silero VAD (`silero_vad.onnx`) are already bundled, so it works offline right away.
+   *(If you download the standalone `tinyasr-dictate.exe`, it automatically downloads English + Silero VAD on first launch.)*
+3. Hold **`F8`** to talk (release to transcribe). Right-click the tray icon and choose **Settings...** to change your hotkey, talk mode, language, or text output mode.
 
 ## Adding More Languages
 
-TinyASR Dictate automatically discovers **any `.tzf` model pack** placed in `models\` (from [TelegramMessenger/TinyASR on Hugging Face](https://huggingface.co/TelegramMessenger/TinyASR/tree/main/models)). No recompilation needed.
+TinyASR Dictate automatically discovers **any `.tzf` (or `.tzf.gz`) model pack** placed in `models\` (from [TelegramMessenger/TinyASR on Hugging Face](https://huggingface.co/TelegramMessenger/TinyASR/tree/main/models)). No recompilation needed — `.tzf.gz` files are decompressed automatically on startup, and `tinylid.bin` is downloaded automatically whenever more than one pack is present.
 
-### Option 1: Use the download script
+### Option 1: Drop `.tzf.gz` or `.tzf` files directly into `models\`
 
-Pass one or more pack names to `-Packs`. Adding multiple packs (or `-WithLid`) also downloads `tinylid.bin` (~4.2 MiB) to enable **Auto (detect)** in the tray menu and Settings:
+Download any `.tzf.gz` from [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR/tree/main/models), drop it straight into `models\`, and restart `tinyasr-dictate.exe`. Every language code in the filename (for example, `fr-de.tzf` → `fr`, `de`) appears in the **Language** menu automatically.
+
+### Option 2: Use the download script
 
 ```powershell
 # Example: English + French/German + Japanese (with auto language detection)
@@ -43,10 +42,6 @@ powershell -ExecutionPolicy Bypass -File scripts\download_models.ps1 -Packs en-r
 # Example: English + Hindi/Marathi/Urdu + Tamil/Telugu/Kannada/Malayalam
 powershell -ExecutionPolicy Bypass -File scripts\download_models.ps1 -Packs en-ru-uk,hi-mr-ur,ta-te-kn-ml -WithLid
 ```
-
-### Option 2: Add `.tzf` files manually
-
-Download any `.tzf.gz` from [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR/tree/main/models), decompress it to `models\<pack>.tzf`, and restart `tinyasr-dictate.exe`. Every language code in the filename (for example, `fr-de.tzf` → `fr`, `de`) appears in the **Language** menu automatically.
 
 ### Optional: Limit auto-detection candidates
 

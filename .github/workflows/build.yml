@@ -46,6 +46,7 @@ jobs:
           Copy-Item scripts/download_models.ps1 dist/scripts/
           Copy-Item README.md dist/
           Copy-Item LICENSE dist/
+          powershell -ExecutionPolicy Bypass -File scripts/download_models.ps1 -ModelsDir dist/models
           Compress-Archive -Path dist/* -DestinationPath dist/tinyasr-dictate-win64.zip -Force
 
           $hashExe = (Get-FileHash target/release/tinyasr-dictate.exe -Algorithm SHA256).Hash.ToLower()

@@ -8,6 +8,7 @@ description = "Ultra-lightweight native Windows x64 dictation app powered by Tel
 [dependencies]
 tinyasr = { path = "vendor/tinyasr" }
 cpal = "0.15"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
