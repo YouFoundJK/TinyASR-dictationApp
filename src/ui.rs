@@ -68,7 +68,7 @@ const COLOR_BTNFACE_BRUSH: isize = 15 + 1;
 const PILL_W: i32 = 152;
 const PILL_H: i32 = 34;
 const TIMER_ANIM_ID: usize = 1;
-const TIMER_ANIM_MS: u32 = 75;
+const TIMER_ANIM_MS: u32 = 50;
 
 const TRAY_ICON_ID: u32 = 1;
 
@@ -90,6 +90,7 @@ struct AppState {
     lang_options: Vec<String>,
     status: AppStatus,
     anim_tick: u32,
+    bar_levels: [f32; 4],
     recorder: Option<Recorder>,
     worker_tx: Sender<EngineCmd>,
     hinstance: HINSTANCE,
@@ -255,6 +256,7 @@ pub fn run(
                 lang_options,
                 status: AppStatus::Idle,
                 anim_tick: 0,
+                bar_levels: [0.0; 4],
                 recorder: None,
                 worker_tx,
                 hinstance,
@@ -518,11 +520,13 @@ fn position_and_show_pill(st: &mut AppState) {
     unsafe {
         match st.status {
             AppStatus::Idle => {
+                st.bar_levels = [0.0; 4];
                 KillTimer(st.dot_hwnd, TIMER_ANIM_ID);
                 ShowWindow(st.dot_hwnd, SW_HIDE);
             }
             AppStatus::Recording | AppStatus::Transcribing => {
                 st.anim_tick = 0;
+                st.bar_levels = [0.0; 4];
                 let mut wa: RECT = zeroed();
                 let ok = SystemParametersInfoW(
                     SPI_GETWORKAREA,
@@ -1066,6 +1070,30 @@ unsafe extern "system" fn dot_wnd_proc(
             if wparam == TIMER_ANIM_ID {
                 with_state(|st| {
                     st.anim_tick = st.anim_tick.wrapping_add(1);
+                    if st.status == AppStatus::Recording {
+                        let raw = st.recorder.as_ref().map_or(0.0, |r| r.level());
+                        // Shift rolling history so bars ripple naturally when speaking and drop flat in silence.
+                        let weights = [0.72f32, 1.0, 0.88, 0.68];
+                        let prev = st.bar_levels;
+                        for i in 0..4 {
+                            let target = if i == 1 {
+                                (raw * weights[i]).clamp(0.0, 1.0)
+                            } else if i == 0 {
+                                (prev[1] * 0.65 + raw * weights[i] * 0.35).clamp(0.0, 1.0)
+                            } else if i == 2 {
+                                (prev[1] * 0.7 + raw * weights[i] * 0.3).clamp(0.0, 1.0)
+                            } else {
+                                (prev[2] * 0.7 + raw * weights[i] * 0.3).clamp(0.0, 1.0)
+                            };
+                            let cur = prev[i];
+                            let next = if target > cur {
+                                cur + (target - cur) * 0.65 // fast attack
+                            } else {
+                                cur * 0.76 + target * 0.24 // smooth decay to flat
+                            };
+                            st.bar_levels[i] = if next < 0.015 { 0.0 } else { next };
+                        }
+                    }
                 });
                 unsafe {
                     InvalidateRect(hwnd, ptr::null(), 0);
@@ -1100,31 +1128,34 @@ unsafe extern "system" fn dot_wnd_proc(
             DeleteObject(bg_brush as HGDIOBJ);
             DeleteObject(border_pen as HGDIOBJ);
 
-            let (status, tick, pill_font) = with_state(|st| {
-                (st.status, st.anim_tick, st.pill_font)
+            let (status, tick, bar_levels, pill_font) = with_state(|st| {
+                (st.status, st.anim_tick, st.bar_levels, st.pill_font)
             })
-            .unwrap_or((AppStatus::Idle, 0, ptr::null_mut()));
+            .unwrap_or((AppStatus::Idle, 0, [0.0; 4], ptr::null_mut()));
 
-            let t = tick as f32 * 0.45;
             match status {
                 AppStatus::Recording => {
-                    // Animated crimson waveform bars
-                    let bar_brush = CreateSolidBrush(rgb(0xFF, 0x4D, 0x5A));
-                    let no_pen = CreatePen(PS_SOLID, 1, rgb(0xFF, 0x4D, 0x5A));
-                    let ob = SelectObject(mem_dc, bar_brush as HGDIOBJ);
-                    let op = SelectObject(mem_dc, no_pen as HGDIOBJ);
+                    // Live microphone-reactive waveform bars (flat & muted when silent, bright crimson on voice)
                     for i in 0..4 {
-                        let phase = t + i as f32 * 1.1;
-                        let wave = (phase.sin() * 0.5 + 0.5) * 10.0;
-                        let bh = (5.0 + wave).round() as i32;
-                        let bx = 18 + i * 6;
+                        let lvl = bar_levels[i];
+                        let color = if lvl < 0.04 {
+                            rgb(0x6B, 0x3A, 0x42)
+                        } else {
+                            rgb(0xFF, 0x4D, 0x5A)
+                        };
+                        let bar_brush = CreateSolidBrush(color);
+                        let no_pen = CreatePen(PS_SOLID, 1, color);
+                        let ob = SelectObject(mem_dc, bar_brush as HGDIOBJ);
+                        let op = SelectObject(mem_dc, no_pen as HGDIOBJ);
+                        let bh = 3 + (lvl * 15.0).round() as i32;
+                        let bx = 18 + i as i32 * 6;
                         let by = (PILL_H - bh) / 2;
                         RoundRect(mem_dc, bx, by, bx + 3, by + bh, 3, 3);
+                        SelectObject(mem_dc, ob);
+                        SelectObject(mem_dc, op);
+                        DeleteObject(bar_brush as HGDIOBJ);
+                        DeleteObject(no_pen as HGDIOBJ);
                     }
-                    SelectObject(mem_dc, ob);
-                    SelectObject(mem_dc, op);
-                    DeleteObject(bar_brush as HGDIOBJ);
-                    DeleteObject(no_pen as HGDIOBJ);
 
                     SetBkMode(mem_dc, TRANSPARENT as i32);
                     SetTextColor(mem_dc, rgb(0xF3, 0xF4, 0xF6));
