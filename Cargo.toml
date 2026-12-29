@@ -3,7 +3,7 @@ name = "tinyasr-dictate"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Ultra-lightweight native Win32 dictation app powered by Telegram TinyASR (EN / HI / ML)"
+description = "Ultra-lightweight native Windows x64 dictation app powered by Telegram TinyASR"
 
 [dependencies]
 tinyasr = { path = "vendor/tinyasr" }

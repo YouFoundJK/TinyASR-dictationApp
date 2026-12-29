@@ -50,7 +50,7 @@ fn main() {
     let Some(models_dir) = config::resolve_models_dir() else {
         show_msg(
             "TinyASR Dictate — Models Missing",
-            "Could not find the TinyASR model files (en-ru-uk.tzf, hi-mr-ur.tzf, ta-te-kn-ml.tzf, silero_vad.onnx, tinylid.bin).\n\nRun scripts\\download_models.ps1 to download them into the models\\ folder next to this executable.",
+            "Could not find silero_vad.onnx and a TinyASR .tzf model file (e.g., en-ru-uk.tzf).\n\nRun scripts\\download_models.ps1 to download them into the models\\ folder next to this executable.",
             MB_ICONERROR,
         );
         unsafe {
@@ -59,13 +59,38 @@ fn main() {
         return;
     };
 
-    let cfg = config::Config::load();
+    let registry = match engine::ModelRegistry::scan(&models_dir) {
+        Ok(r) => r,
+        Err(err) => {
+            show_msg("TinyASR Dictate", &err, MB_ICONERROR);
+            unsafe {
+                CloseHandle(mutex);
+            }
+            return;
+        }
+    };
+    let available_langs = registry.available_langs();
+    let has_lid = models_dir.join("tinylid.bin").is_file();
+
+    let mut cfg = config::Config::load();
+    if cfg.lang_mode == "auto" && !has_lid {
+        cfg.lang_mode = registry.default_lang();
+    } else if cfg.lang_mode != "auto" && registry.path_for_lang(&cfg.lang_mode).is_none() {
+        cfg.lang_mode = registry.default_lang();
+    }
+
     let notify_hwnd = Arc::new(AtomicIsize::new(0));
     let (worker_tx, worker_handle) =
         engine::spawn_worker(models_dir, cfg.threads, Arc::clone(&notify_hwnd));
 
     let mut hwnd_raw: isize = 0;
-    let main_hwnd = match ui::run(cfg.clone(), worker_tx.clone(), &mut hwnd_raw) {
+    let main_hwnd = match ui::run(
+        cfg.clone(),
+        available_langs,
+        has_lid,
+        worker_tx.clone(),
+        &mut hwnd_raw,
+    ) {
         Ok(h) => h,
         Err(err) => {
             show_msg("TinyASR Dictate", &err, MB_ICONERROR);

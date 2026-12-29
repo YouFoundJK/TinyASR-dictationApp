@@ -32,7 +32,7 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, FillRect, PAINTSTRUCT};
 
 use crate::audio::Recorder;
-use crate::config::{Config, LangMode, OutputMode, TalkMode, vk_to_name};
+use crate::config::{Config, OutputMode, TalkMode, lang_display_name, vk_to_name};
 use crate::engine::{EngineCmd, STATUS_ERROR, WM_APP_STATUS};
 use crate::hotkey::{HotkeyHook, WM_APP_HOTKEY_DOWN, WM_APP_HOTKEY_UP, WM_APP_KEY_CAPTURED};
 
@@ -43,13 +43,10 @@ const IDM_SETTINGS: usize = 1001;
 const IDM_EXIT: usize = 1002;
 const IDM_TALK_HOLD: usize = 1010;
 const IDM_TALK_TOGGLE: usize = 1011;
-const IDM_LANG_AUTO: usize = 1020;
-const IDM_LANG_EN: usize = 1021;
-const IDM_LANG_HI: usize = 1022;
-const IDM_LANG_ML: usize = 1023;
 const IDM_OUT_AUTOPASTE: usize = 1030;
 const IDM_OUT_SENDINPUT: usize = 1031;
 const IDM_OUT_CLIPBOARD: usize = 1032;
+const IDM_LANG_BASE: usize = 1100;
 
 // Settings dialog control IDs
 const IDC_HOTKEY_EDIT: isize = 2001;
@@ -81,6 +78,7 @@ enum AppStatus {
 
 struct AppState {
     config: Config,
+    lang_options: Vec<String>,
     status: AppStatus,
     recorder: Option<Recorder>,
     worker_tx: Sender<EngineCmd>,
@@ -105,7 +103,19 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-pub fn run(config: Config, worker_tx: Sender<EngineCmd>, hwnd_out: &mut isize) -> Result<HWND, String> {
+pub fn run(
+    config: Config,
+    available_langs: Vec<String>,
+    has_lid: bool,
+    worker_tx: Sender<EngineCmd>,
+    hwnd_out: &mut isize,
+) -> Result<HWND, String> {
+    let mut lang_options = Vec::new();
+    if has_lid {
+        lang_options.push("auto".to_string());
+    }
+    lang_options.extend(available_langs);
+
     let hinstance: HINSTANCE = unsafe { GetModuleHandleW(ptr::null()) };
 
     let main_class = wide("TinyAsrDictateMain");
@@ -206,6 +216,7 @@ pub fn run(config: Config, worker_tx: Sender<EngineCmd>, hwnd_out: &mut isize) -
         APP_STATE.with(|cell| {
             *cell.borrow_mut() = Some(AppState {
                 config,
+                lang_options,
                 status: AppStatus::Idle,
                 recorder: None,
                 worker_tx,
@@ -348,7 +359,7 @@ fn build_tooltip(state: &AppState) -> String {
     let mut s = format!(
         "TinyASR Dictate [{status}] — {key} ({}, {})",
         state.config.talk_mode.as_str(),
-        state.config.lang_mode.as_str().to_uppercase()
+        state.config.lang_mode.to_uppercase()
     );
     if !state.last_info.is_empty() && state.status == AppStatus::Idle {
         s.push('\n');
@@ -474,7 +485,8 @@ fn stop_recording_and_transcribe(st: &mut AppState) {
     set_status(st, AppStatus::Transcribing);
     let _ = st.worker_tx.send(EngineCmd::Transcribe {
         audio,
-        lang_mode: st.config.lang_mode,
+        lang_mode: st.config.lang_mode.clone(),
+        lid_langs: st.config.lid_langs.clone(),
         output_mode: st.config.output_mode,
     });
 }
@@ -503,10 +515,14 @@ fn show_tray_menu(st: &AppState) {
         append(menu, MF_POPUP, talk_menu as usize, "Talk Mode");
 
         let lang_menu = CreatePopupMenu();
-        append(lang_menu, check(st.config.lang_mode == LangMode::Auto), IDM_LANG_AUTO, LangMode::Auto.label());
-        append(lang_menu, check(st.config.lang_mode == LangMode::En), IDM_LANG_EN, LangMode::En.label());
-        append(lang_menu, check(st.config.lang_mode == LangMode::Hi), IDM_LANG_HI, LangMode::Hi.label());
-        append(lang_menu, check(st.config.lang_mode == LangMode::Ml), IDM_LANG_ML, LangMode::Ml.label());
+        for (idx, code) in st.lang_options.iter().enumerate() {
+            append(
+                lang_menu,
+                check(st.config.lang_mode.eq_ignore_ascii_case(code)),
+                IDM_LANG_BASE + idx,
+                &lang_display_name(code),
+            );
+        }
         append(menu, MF_POPUP, lang_menu as usize, "Language");
 
         let out_menu = CreatePopupMenu();
@@ -679,14 +695,19 @@ fn open_settings_dialog(st: &mut AppState) {
             ptr::null(),
         );
         apply_font(cb_lang);
-        for mode in [LangMode::Auto, LangMode::En, LangMode::Hi, LangMode::Ml] {
-            let w = wide(mode.label());
+        for code in &st.lang_options {
+            let w = wide(&lang_display_name(code));
             windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(cb_lang, CB_ADDSTRING, 0, w.as_ptr() as LPARAM);
         }
+        let selected_lang = st
+            .lang_options
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(&st.config.lang_mode))
+            .unwrap_or(0);
         windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
             cb_lang,
             CB_SETCURSEL,
-            st.config.lang_mode.to_index() as WPARAM,
+            selected_lang as WPARAM,
             0,
         );
 
@@ -840,25 +861,6 @@ unsafe extern "system" fn main_wnd_proc(
                         st.config.talk_mode = TalkMode::Toggle;
                         changed = true;
                     }
-                    IDM_LANG_AUTO => {
-                        st.config.lang_mode = LangMode::Auto;
-                        changed = true;
-                    }
-                    IDM_LANG_EN => {
-                        st.config.lang_mode = LangMode::En;
-                        let _ = st.worker_tx.send(EngineCmd::Preload(LangMode::En));
-                        changed = true;
-                    }
-                    IDM_LANG_HI => {
-                        st.config.lang_mode = LangMode::Hi;
-                        let _ = st.worker_tx.send(EngineCmd::Preload(LangMode::Hi));
-                        changed = true;
-                    }
-                    IDM_LANG_ML => {
-                        st.config.lang_mode = LangMode::Ml;
-                        let _ = st.worker_tx.send(EngineCmd::Preload(LangMode::Ml));
-                        changed = true;
-                    }
                     IDM_OUT_AUTOPASTE => {
                         st.config.output_mode = OutputMode::AutoPaste;
                         changed = true;
@@ -874,6 +876,14 @@ unsafe extern "system" fn main_wnd_proc(
                     IDM_EXIT => unsafe {
                         DestroyWindow(hwnd);
                     },
+                    other if other >= IDM_LANG_BASE && other < IDM_LANG_BASE + st.lang_options.len() => {
+                        let code = st.lang_options[other - IDM_LANG_BASE].clone();
+                        st.config.lang_mode = code.clone();
+                        if !code.eq_ignore_ascii_case("auto") {
+                            let _ = st.worker_tx.send(EngineCmd::Preload(code));
+                        }
+                        changed = true;
+                    }
                     _ => {}
                 }
                 if changed {
@@ -1036,10 +1046,12 @@ unsafe extern "system" fn settings_wnd_proc(
                             ) as i32
                         };
 
-                        let prev_lang = st.config.lang_mode;
+                        let prev_lang = st.config.lang_mode.clone();
                         st.config.hotkey_vk = st.pending_vk;
                         st.config.talk_mode = if hold_checked { TalkMode::Hold } else { TalkMode::Toggle };
-                        st.config.lang_mode = LangMode::from_index(lang_idx);
+                        if let Some(code) = st.lang_options.get(lang_idx.max(0) as usize) {
+                            st.config.lang_mode = code.clone();
+                        }
                         st.config.output_mode = OutputMode::from_index(out_idx);
                         st.capturing_key = false;
 
@@ -1047,8 +1059,8 @@ unsafe extern "system" fn settings_wnd_proc(
                         let _ = st.config.save();
                         update_tray_icon(st);
 
-                        if st.config.lang_mode != prev_lang && st.config.lang_mode != LangMode::Auto {
-                            let _ = st.worker_tx.send(EngineCmd::Preload(st.config.lang_mode));
+                        if st.config.lang_mode != prev_lang && !st.config.lang_mode.eq_ignore_ascii_case("auto") {
+                            let _ = st.worker_tx.send(EngineCmd::Preload(st.config.lang_mode.clone()));
                         }
                     });
                     unsafe {

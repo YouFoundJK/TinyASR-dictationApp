@@ -35,61 +35,6 @@ impl TalkMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LangMode {
-    Auto,
-    En,
-    Hi,
-    Ml,
-}
-
-impl LangMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            LangMode::Auto => "auto",
-            LangMode::En => "en",
-            LangMode::Hi => "hi",
-            LangMode::Ml => "ml",
-        }
-    }
-
-    pub fn from_str(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "en" | "english" => LangMode::En,
-            "hi" | "hindi" => LangMode::Hi,
-            "ml" | "malayalam" => LangMode::Ml,
-            _ => LangMode::Auto,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            LangMode::Auto => "Auto (EN / HI / ML)",
-            LangMode::En => "English",
-            LangMode::Hi => "Hindi",
-            LangMode::Ml => "Malayalam",
-        }
-    }
-
-    pub fn from_index(idx: i32) -> Self {
-        match idx {
-            1 => LangMode::En,
-            2 => LangMode::Hi,
-            3 => LangMode::Ml,
-            _ => LangMode::Auto,
-        }
-    }
-
-    pub fn to_index(self) -> i32 {
-        match self {
-            LangMode::Auto => 0,
-            LangMode::En => 1,
-            LangMode::Hi => 2,
-            LangMode::Ml => 3,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputMode {
     AutoPaste,
     SendInput,
@@ -139,10 +84,20 @@ impl OutputMode {
 }
 
 #[derive(Clone, Debug)]
+pub struct DiscoveredPack {
+    pub file_name: String,
+    pub path: PathBuf,
+    pub langs: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
 pub struct Config {
     pub hotkey_vk: u32,
     pub talk_mode: TalkMode,
-    pub lang_mode: LangMode,
+    /// `"en"` by default, `"auto"` (when `tinylid.bin` is present), or any language code found in `models/*.tzf`.
+    pub lang_mode: String,
+    /// Optional comma-separated list of candidate languages for `"auto"` mode (empty = all discovered).
+    pub lid_langs: Vec<String>,
     pub output_mode: OutputMode,
     pub threads: usize,
 }
@@ -155,7 +110,8 @@ impl Default for Config {
         Self {
             hotkey_vk: DEFAULT_HOTKEY_VK,
             talk_mode: TalkMode::Hold,
-            lang_mode: LangMode::Auto,
+            lang_mode: "en".to_string(),
+            lid_langs: Vec::new(),
             output_mode: OutputMode::AutoPaste,
             threads,
         }
@@ -195,7 +151,19 @@ impl Config {
                         }
                     }
                     "talk_mode" => cfg.talk_mode = TalkMode::from_str(v),
-                    "lang_mode" => cfg.lang_mode = LangMode::from_str(v),
+                    "lang_mode" => {
+                        let normalized = v.to_ascii_lowercase();
+                        if !normalized.is_empty() {
+                            cfg.lang_mode = normalized;
+                        }
+                    }
+                    "lid_langs" => {
+                        cfg.lid_langs = v
+                            .split(',')
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                    }
                     "output_mode" => cfg.output_mode = OutputMode::from_str(v),
                     "threads" => {
                         if let Ok(t) = v.parse::<usize>() {
@@ -211,16 +179,22 @@ impl Config {
 
     pub fn save(&self) -> Result<(), String> {
         let path = Self::config_path();
+        let lid_line = if self.lid_langs.is_empty() {
+            "# lid_langs=en,hi,ml\n".to_string()
+        } else {
+            format!("lid_langs={}\n", self.lid_langs.join(","))
+        };
         let text = format!(
             "# TinyASR Dictate configuration\n\
              hotkey_vk=0x{:02X}\n\
              talk_mode={}\n\
              lang_mode={}\n\
+             {lid_line}\
              output_mode={}\n\
              threads={}\n",
             self.hotkey_vk,
             self.talk_mode.as_str(),
-            self.lang_mode.as_str(),
+            self.lang_mode,
             self.output_mode.as_str(),
             self.threads,
         );
@@ -236,12 +210,57 @@ fn parse_vk(s: &str) -> Result<u32, std::num::ParseIntError> {
     }
 }
 
+pub fn discover_model_packs(dir: &Path) -> Vec<DiscoveredPack> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut packs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !ext.eq_ignore_ascii_case("tzf") {
+            continue;
+        }
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()).map(String::from) else {
+            continue;
+        };
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let langs: Vec<String> = stem
+            .split('-')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !langs.is_empty() {
+            packs.push(DiscoveredPack {
+                file_name,
+                path,
+                langs,
+            });
+        }
+    }
+
+    // Sort alphabetically, placing English packs (`en` or `en-*`) first.
+    packs.sort_by(|a, b| {
+        let a_en = a.langs.iter().any(|l| l == "en");
+        let b_en = b.langs.iter().any(|l| l == "en");
+        match (a_en, b_en) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            _ => a.file_name.cmp(&b.file_name),
+        }
+    });
+    packs
+}
+
 fn has_required_models(dir: &Path) -> bool {
-    dir.join("en-ru-uk.tzf").is_file()
-        && dir.join("hi-mr-ur.tzf").is_file()
-        && dir.join("ta-te-kn-ml.tzf").is_file()
-        && dir.join("silero_vad.onnx").is_file()
-        && dir.join("tinylid.bin").is_file()
+    dir.join("silero_vad.onnx").is_file() && !discover_model_packs(dir).is_empty()
 }
 
 pub fn resolve_models_dir() -> Option<PathBuf> {
@@ -262,6 +281,90 @@ pub fn resolve_models_dir() -> Option<PathBuf> {
     candidates.push(PathBuf::from("../../../models"));
 
     candidates.into_iter().find(|p| has_required_models(p))
+}
+
+pub fn lang_display_name(code: &str) -> String {
+    if code.eq_ignore_ascii_case("auto") {
+        return "Auto (detect)".to_string();
+    }
+    let lower = code.to_ascii_lowercase();
+    let name = match lower.as_str() {
+        "en" => "English",
+        "es" => "Spanish",
+        "it" => "Italian",
+        "pt" => "Portuguese",
+        "fr" => "French",
+        "de" => "German",
+        "nl" => "Dutch",
+        "ru" => "Russian",
+        "uk" => "Ukrainian",
+        "be" => "Belarusian",
+        "pl" => "Polish",
+        "cs" => "Czech",
+        "sk" => "Slovak",
+        "bg" => "Bulgarian",
+        "sr" => "Serbian",
+        "hr" => "Croatian",
+        "bs" => "Bosnian",
+        "sl" => "Slovenian",
+        "mk" => "Macedonian",
+        "ro" => "Romanian",
+        "sq" => "Albanian",
+        "el" => "Greek",
+        "hu" => "Hungarian",
+        "fi" => "Finnish",
+        "et" => "Estonian",
+        "lt" => "Lithuanian",
+        "lv" => "Latvian",
+        "sv" => "Swedish",
+        "no" => "Norwegian",
+        "da" => "Danish",
+        "is" => "Icelandic",
+        "af" => "Afrikaans",
+        "tr" => "Turkish",
+        "az" => "Azerbaijani",
+        "ar" => "Arabic",
+        "he" => "Hebrew",
+        "fa" => "Persian",
+        "hi" => "Hindi",
+        "mr" => "Marathi",
+        "ur" => "Urdu",
+        "bn" => "Bengali",
+        "gu" => "Gujarati",
+        "pa" => "Punjabi",
+        "si" => "Sinhala",
+        "or" => "Odia",
+        "as" => "Assamese",
+        "ta" => "Tamil",
+        "te" => "Telugu",
+        "kn" => "Kannada",
+        "ml" => "Malayalam",
+        "th" => "Thai",
+        "lo" => "Lao",
+        "vi" => "Vietnamese",
+        "id" => "Indonesian",
+        "ms" => "Malay",
+        "km" => "Khmer",
+        "my" => "Burmese",
+        "zh" => "Chinese",
+        "yue" => "Cantonese",
+        "ja" => "Japanese",
+        "ko" => "Korean",
+        "am" => "Amharic",
+        "ka" => "Georgian",
+        "hy" => "Armenian",
+        "kk" => "Kazakh",
+        "ky" => "Kyrgyz",
+        "uz" => "Uzbek",
+        "tg" => "Tajik",
+        "tk" => "Turkmen",
+        "tt" => "Tatar",
+        "ba" => "Bashkir",
+        "mn" => "Mongolian",
+        "ku" => "Kurdish",
+        _ => return code.to_ascii_uppercase(),
+    };
+    format!("{name} ({lower})")
 }
 
 pub fn is_modifier_vk(vk: u32) -> bool {
