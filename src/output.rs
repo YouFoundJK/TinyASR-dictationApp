@@ -1,0 +1,189 @@
+use std::mem::size_of;
+use std::ptr;
+use std::thread;
+use std::time::Duration;
+
+use windows_sys::Win32::Foundation::{GlobalFree, HANDLE};
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+};
+use windows_sys::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput,
+    VK_CONTROL, VK_RETURN,
+};
+
+use crate::config::OutputMode;
+
+const CF_UNICODETEXT: u32 = 13;
+const VK_V: u16 = 0x56;
+
+pub fn deliver_text(text: &str, mode: OutputMode) -> Result<(), String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(());
+    }
+
+    match mode {
+        OutputMode::Clipboard => set_clipboard_text(text),
+        OutputMode::AutoPaste => {
+            let saved = get_clipboard_text();
+            set_clipboard_text(text)?;
+            // Small pause so Windows clipboard viewers settle before Ctrl+V.
+            thread::sleep(Duration::from_millis(20));
+            send_ctrl_v()?;
+            thread::sleep(Duration::from_millis(90));
+            if let Some(prev) = saved {
+                let _ = set_clipboard_text(&prev);
+            }
+            Ok(())
+        }
+        OutputMode::SendInput => send_unicode_text(text),
+    }
+}
+
+fn open_clipboard_retry() -> Result<(), String> {
+    for _ in 0..10 {
+        if unsafe { OpenClipboard(ptr::null_mut()) } != 0 {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Err("Could not open Windows clipboard".to_string())
+}
+
+fn get_clipboard_text() -> Option<String> {
+    if open_clipboard_retry().is_err() {
+        return None;
+    }
+    let result = unsafe {
+        let handle = GetClipboardData(CF_UNICODETEXT);
+        if handle.is_null() {
+            None
+        } else {
+            let ptr = GlobalLock(handle as _) as *const u16;
+            if ptr.is_null() {
+                None
+            } else {
+                let mut len = 0usize;
+                while *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr, len);
+                let text = String::from_utf16_lossy(slice);
+                GlobalUnlock(handle as _);
+                Some(text)
+            }
+        }
+    };
+    unsafe {
+        CloseClipboard();
+    }
+    result
+}
+
+fn set_clipboard_text(text: &str) -> Result<(), String> {
+    open_clipboard_retry()?;
+    let res = unsafe {
+        if EmptyClipboard() == 0 {
+            CloseClipboard();
+            return Err("EmptyClipboard failed".to_string());
+        }
+
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = wide.len() * size_of::<u16>();
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if hmem.is_null() {
+            CloseClipboard();
+            return Err("GlobalAlloc failed".to_string());
+        }
+
+        let dst = GlobalLock(hmem) as *mut u16;
+        if dst.is_null() {
+            GlobalFree(hmem);
+            CloseClipboard();
+            return Err("GlobalLock failed".to_string());
+        }
+
+        ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+        GlobalUnlock(hmem);
+
+        if SetClipboardData(CF_UNICODETEXT, hmem as HANDLE).is_null() {
+            GlobalFree(hmem);
+            CloseClipboard();
+            return Err("SetClipboardData failed".to_string());
+        }
+
+        CloseClipboard();
+        Ok(())
+    };
+    res
+}
+
+fn make_key_input(vk: u16, scan: u16, flags: u32) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn send_ctrl_v() -> Result<(), String> {
+    let inputs = [
+        make_key_input(VK_CONTROL, 0, 0),
+        make_key_input(VK_V, 0, 0),
+        make_key_input(VK_V, 0, KEYEVENTF_KEYUP),
+        make_key_input(VK_CONTROL, 0, KEYEVENTF_KEYUP),
+    ];
+    let sent = unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            size_of::<INPUT>() as i32,
+        )
+    };
+    if sent != inputs.len() as u32 {
+        return Err("SendInput failed for Ctrl+V".to_string());
+    }
+    Ok(())
+}
+
+fn send_unicode_text(text: &str) -> Result<(), String> {
+    let mut inputs = Vec::with_capacity(text.len() * 2);
+    for unit in text.encode_utf16() {
+        if unit == b'\r' as u16 {
+            continue;
+        }
+        if unit == b'\n' as u16 {
+            inputs.push(make_key_input(VK_RETURN, 0, 0));
+            inputs.push(make_key_input(VK_RETURN, 0, KEYEVENTF_KEYUP));
+        } else {
+            inputs.push(make_key_input(0, unit, KEYEVENTF_UNICODE));
+            inputs.push(make_key_input(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+        }
+    }
+    if inputs.is_empty() {
+        return Ok(());
+    }
+
+    let sent = unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            size_of::<INPUT>() as i32,
+        )
+    };
+    if sent != inputs.len() as u32 {
+        return Err("SendInput failed while typing Unicode text".to_string());
+    }
+    Ok(())
+}

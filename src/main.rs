@@ -1,0 +1,104 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod audio;
+mod config;
+mod engine;
+mod hotkey;
+mod output;
+mod ui;
+
+use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicIsize, Ordering};
+
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MessageBoxW,
+};
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn show_msg(title: &str, body: &str, icon: u32) {
+    let t = wide(title);
+    let b = wide(body);
+    unsafe {
+        MessageBoxW(ptr::null_mut(), b.as_ptr(), t.as_ptr(), MB_OK | icon);
+    }
+}
+
+fn main() {
+    let mutex_name = wide("Local\\TinyAsrDictateMutex");
+    let mutex = unsafe { CreateMutexW(ptr::null(), 1, mutex_name.as_ptr()) };
+    if mutex.is_null() {
+        return;
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        show_msg(
+            "TinyASR Dictate",
+            "TinyASR Dictate is already running in the system tray.",
+            MB_ICONINFORMATION,
+        );
+        unsafe {
+            CloseHandle(mutex);
+        }
+        return;
+    }
+
+    let Some(models_dir) = config::resolve_models_dir() else {
+        show_msg(
+            "TinyASR Dictate — Models Missing",
+            "Could not find the TinyASR model files (en-ru-uk.tzf, hi-mr-ur.tzf, ta-te-kn-ml.tzf, silero_vad.onnx, tinylid.bin).\n\nRun scripts\\download_models.ps1 to download them into the models\\ folder next to this executable.",
+            MB_ICONERROR,
+        );
+        unsafe {
+            CloseHandle(mutex);
+        }
+        return;
+    };
+
+    let cfg = config::Config::load();
+    let notify_hwnd = Arc::new(AtomicIsize::new(0));
+    let (worker_tx, worker_handle) =
+        engine::spawn_worker(models_dir, cfg.threads, Arc::clone(&notify_hwnd));
+
+    let mut hwnd_raw: isize = 0;
+    let main_hwnd = match ui::run(cfg.clone(), worker_tx.clone(), &mut hwnd_raw) {
+        Ok(h) => h,
+        Err(err) => {
+            show_msg("TinyASR Dictate", &err, MB_ICONERROR);
+            let _ = worker_tx.send(engine::EngineCmd::Shutdown);
+            let _ = worker_handle.join();
+            unsafe {
+                CloseHandle(mutex);
+            }
+            return;
+        }
+    };
+
+    notify_hwnd.store(hwnd_raw, Ordering::Release);
+
+    let hook = match hotkey::HotkeyHook::install(main_hwnd, cfg.hotkey_vk) {
+        Ok(h) => h,
+        Err(err) => {
+            show_msg("TinyASR Dictate", &err, MB_ICONERROR);
+            let _ = worker_tx.send(engine::EngineCmd::Shutdown);
+            let _ = worker_handle.join();
+            unsafe {
+                CloseHandle(mutex);
+            }
+            return;
+        }
+    };
+
+    ui::message_loop();
+
+    drop(hook);
+    let _ = worker_tx.send(engine::EngineCmd::Shutdown);
+    let _ = worker_handle.join();
+    unsafe {
+        CloseHandle(mutex);
+    }
+}

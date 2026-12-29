@@ -1,0 +1,13 @@
+# Rust build artifacts
+/target/
+
+# Downloaded TinyASR model weights (~125 MiB; fetch via scripts/download_models.ps1)
+/models/
+
+# Local user settings
+tinyasr-dictate.cfg
+
+# Logs and OS metadata
+*.log
+.DS_Store
+Thumbs.db
