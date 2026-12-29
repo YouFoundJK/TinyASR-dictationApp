@@ -454,3 +454,38 @@ pub fn vk_to_name(vk: u32) -> String {
 
     format!("VK 0x{vk:02X}")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn talk_and_output_modes_roundtrip() {
+        assert_eq!(TalkMode::from_str(TalkMode::Hold.as_str()), TalkMode::Hold);
+        assert_eq!(TalkMode::from_str(TalkMode::Toggle.as_str()), TalkMode::Toggle);
+        assert_eq!(TalkMode::from_str("press"), TalkMode::Toggle);
+        assert_eq!(TalkMode::from_str("unknown"), TalkMode::Hold);
+
+        for mode in [OutputMode::AutoPaste, OutputMode::SendInput, OutputMode::Clipboard] {
+            assert_eq!(OutputMode::from_str(mode.as_str()), mode);
+            assert_eq!(OutputMode::from_index(mode.to_index()), mode);
+        }
+    }
+
+    #[test]
+    fn lang_display_names_format_cleanly() {
+        assert_eq!(lang_display_name("auto"), "Auto (detect)");
+        assert_eq!(lang_display_name("en"), "English (en)");
+        assert_eq!(lang_display_name("de"), "German (de)");
+        assert_eq!(lang_display_name("hi"), "Hindi (hi)");
+        assert_eq!(lang_display_name("ml"), "Malayalam (ml)");
+        assert_eq!(lang_display_name("xx"), "XX");
+    }
+
+    #[test]
+    fn parse_vk_supports_hex_and_decimal() {
+        assert_eq!(parse_vk("0x77").unwrap(), 0x77);
+        assert_eq!(parse_vk("0X78").unwrap(), 0x78);
+        assert_eq!(parse_vk("119").unwrap(), 119);
+    }
+}

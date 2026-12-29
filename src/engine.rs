@@ -361,8 +361,10 @@ mod tests {
 
     #[test]
     fn verify_models_swap_and_ram() {
-        let dir = crate::config::resolve_models_dir()
-            .expect("models directory with silero_vad.onnx and at least one .tzf must exist");
+        let Some(dir) = crate::config::resolve_models_dir() else {
+            println!("Skipping verify_models_swap_and_ram: no models/ directory found.");
+            return;
+        };
         println!("Models dir: {}", dir.display());
 
         let (ws0, priv0) = process_ram_mib();
@@ -421,5 +423,56 @@ mod tests {
                 t.elapsed().as_secs_f64() * 1000.0
             );
         }
+    }
+
+    #[test]
+    fn verify_no_memory_leak() {
+        let Some(dir) = crate::config::resolve_models_dir() else {
+            println!("Skipping verify_no_memory_leak: no models/ directory found.");
+            return;
+        };
+
+        let mut engine = AsrEngine::new(dir, 4).expect("AsrEngine::new should succeed");
+        let packs: Vec<String> = engine
+            .registry()
+            .packs()
+            .iter()
+            .map(|p| p.langs[0].clone())
+            .collect();
+        assert!(!packs.is_empty());
+
+        let dummy_audio = vec![0.0f32; 16_000];
+        let mut priv_cycle2 = 0.0f64;
+        let mut priv_cycle10 = 0.0f64;
+
+        for cycle in 1..=10 {
+            for lang in &packs {
+                let _ = engine
+                    .transcribe(&dummy_audio, lang, &[])
+                    .expect("cycle transcribe should succeed");
+            }
+            if engine.has_lid() {
+                let _ = engine
+                    .transcribe(&dummy_audio, "auto", &[])
+                    .expect("cycle auto transcribe should succeed");
+            }
+            let (ws, priv_b) = process_ram_mib();
+            println!("Leak check cycle {cycle:2}/10: WS={ws:5.1} MiB, Private={priv_b:5.1} MiB");
+            if cycle == 2 {
+                priv_cycle2 = priv_b;
+            }
+            if cycle == 10 {
+                priv_cycle10 = priv_b;
+            }
+        }
+
+        let growth = priv_cycle10 - priv_cycle2;
+        println!(
+            "Private RAM delta (cycle 2 -> cycle 10): {growth:+.2} MiB"
+        );
+        assert!(
+            growth < 10.0,
+            "Unexpected Private RAM growth across 10 cycles: {growth:+.2} MiB"
+        );
     }
 }
