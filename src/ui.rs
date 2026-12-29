@@ -18,7 +18,7 @@ use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BM_SETCHECK, BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING,
     CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CreateIconIndirect, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
     ES_AUTOHSCROLL, ES_READONLY, GetCursorPos, GetMessageW, GetSystemMetrics, HICON, HMENU,
@@ -49,6 +49,7 @@ const IDM_TALK_TOGGLE: usize = 1011;
 const IDM_OUT_AUTOPASTE: usize = 1030;
 const IDM_OUT_SENDINPUT: usize = 1031;
 const IDM_OUT_CLIPBOARD: usize = 1032;
+const IDM_SMART_FORMAT: usize = 1040;
 const IDM_LANG_BASE: usize = 1100;
 
 // Settings dialog control IDs
@@ -58,6 +59,7 @@ const IDC_TALK_HOLD: isize = 2003;
 const IDC_TALK_TOGGLE: isize = 2004;
 const IDC_LANG_COMBO: isize = 2005;
 const IDC_OUT_COMBO: isize = 2006;
+const IDC_SMART_FORMAT: isize = 2009;
 const IDC_BTN_SAVE: isize = 2007;
 const IDC_BTN_CANCEL: isize = 2008;
 
@@ -597,6 +599,7 @@ fn stop_recording_and_transcribe(st: &mut AppState) {
         lang_mode: st.config.lang_mode.clone(),
         lid_langs: st.config.lid_langs.clone(),
         output_mode: st.config.output_mode,
+        smart_format: st.config.smart_format,
     });
 }
 
@@ -640,6 +643,8 @@ fn show_tray_menu(st: &AppState) {
         append(out_menu, check(st.config.output_mode == OutputMode::Clipboard), IDM_OUT_CLIPBOARD, OutputMode::Clipboard.label());
         append(menu, MF_POPUP, out_menu as usize, "Text Output");
 
+        append(menu, check(st.config.smart_format), IDM_SMART_FORMAT, "Smart Formatting (Lists & Cleanup)");
+
         append(menu, MF_SEPARATOR, 0, "");
         append(menu, MF_STRING, IDM_EXIT, "Exit");
 
@@ -666,7 +671,7 @@ fn open_settings_dialog(st: &mut AppState) {
     let class = wide("TinyAsrDictateSettings");
     let title = wide("TinyASR Dictate — Settings");
     let w = 360;
-    let h = 250;
+    let h = 282;
     let (x, y) = unsafe {
         let sx = GetSystemMetrics(SM_CXSCREEN);
         let sy = GetSystemMetrics(SM_CYSCREEN);
@@ -860,13 +865,37 @@ fn open_settings_dialog(st: &mut AppState) {
             0,
         );
 
+        let cb_smart = CreateWindowExW(
+            0,
+            wide("BUTTON").as_ptr(),
+            wide("Smart Formatting (lists, cleanup, cues)").as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+            16,
+            174,
+            320,
+            22,
+            hwnd,
+            IDC_SMART_FORMAT as HMENU,
+            st.hinstance,
+            ptr::null(),
+        );
+        apply_font(cb_smart);
+        if st.config.smart_format {
+            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+                cb_smart,
+                BM_SETCHECK,
+                BST_CHECKED as WPARAM,
+                0,
+            );
+        }
+
         let btn_save = CreateWindowExW(
             0,
             wide("BUTTON").as_ptr(),
             wide("Save").as_ptr(),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
             162,
-            178,
+            210,
             84,
             28,
             hwnd,
@@ -882,7 +911,7 @@ fn open_settings_dialog(st: &mut AppState) {
             wide("Cancel").as_ptr(),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
             254,
-            178,
+            210,
             84,
             28,
             hwnd,
@@ -993,6 +1022,10 @@ unsafe extern "system" fn main_wnd_proc(
                     }
                     IDM_OUT_CLIPBOARD => {
                         st.config.output_mode = OutputMode::Clipboard;
+                        changed = true;
+                    }
+                    IDM_SMART_FORMAT => {
+                        st.config.smart_format = !st.config.smart_format;
                         changed = true;
                     }
                     IDM_EXIT => unsafe {
@@ -1315,6 +1348,19 @@ unsafe extern "system" fn settings_wnd_proc(
                             ) as i32
                         };
 
+                        let smart_checked = unsafe {
+                            let cb = windows_sys::Win32::UI::WindowsAndMessaging::GetDlgItem(
+                                hwnd,
+                                IDC_SMART_FORMAT as i32,
+                            );
+                            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+                                cb,
+                                BM_GETCHECK,
+                                0,
+                                0,
+                            ) == BST_CHECKED as isize
+                        };
+
                         let prev_lang = st.config.lang_mode.clone();
                         st.config.hotkey_vk = st.pending_vk;
                         st.config.talk_mode = if hold_checked { TalkMode::Hold } else { TalkMode::Toggle };
@@ -1322,6 +1368,7 @@ unsafe extern "system" fn settings_wnd_proc(
                             st.config.lang_mode = code.clone();
                         }
                         st.config.output_mode = OutputMode::from_index(out_idx);
+                        st.config.smart_format = smart_checked;
                         st.capturing_key = false;
 
                         HotkeyHook::set_hotkey(st.config.hotkey_vk);

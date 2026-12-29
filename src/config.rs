@@ -99,6 +99,7 @@ pub struct Config {
     /// Optional comma-separated list of candidate languages for `"auto"` mode (empty = all discovered).
     pub lid_langs: Vec<String>,
     pub output_mode: OutputMode,
+    pub smart_format: bool,
     pub threads: usize,
 }
 
@@ -113,6 +114,7 @@ impl Default for Config {
             lang_mode: "auto".to_string(),
             lid_langs: Vec::new(),
             output_mode: OutputMode::AutoPaste,
+            smart_format: true,
             threads,
         }
     }
@@ -165,6 +167,12 @@ impl Config {
                             .collect();
                     }
                     "output_mode" => cfg.output_mode = OutputMode::from_str(v),
+                    "smart_format" => {
+                        cfg.smart_format = matches!(
+                            v.to_ascii_lowercase().as_str(),
+                            "true" | "1" | "yes" | "on"
+                        );
+                    }
                     "threads" => {
                         if let Ok(t) = v.parse::<usize>() {
                             cfg.threads = t.clamp(1, 8);
@@ -191,11 +199,13 @@ impl Config {
              lang_mode={}\n\
              {lid_line}\
              output_mode={}\n\
+             smart_format={}\n\
              threads={}\n",
             self.hotkey_vk,
             self.talk_mode.as_str(),
             self.lang_mode,
             self.output_mode.as_str(),
+            self.smart_format,
             self.threads,
         );
         fs::write(&path, text).map_err(|e| format!("Failed to save {}: {e}", path.display()))

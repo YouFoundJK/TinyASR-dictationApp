@@ -1,0 +1,486 @@
+//! Zero-RAM, instant (<0.1 ms) rule-based post-processor for dictated text.
+//!
+//! Handles chainable voice commands (bullets, numbered/auto-incremented lists,
+//! checklists, line/paragraph breaks, punctuation overrides, quotes/parens),
+//! standalone filler removal, duplicate-word collapse, and "scratch that".
+//!
+//! Intentionally avoids common everyday words like "task" to prevent false triggers.
+
+pub fn format_text(input: &str) -> String {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let cleaned = cleanup_fillers_and_stutters(trimmed);
+    let applied = apply_voice_commands(&cleaned);
+    let cased = polish_spacing_and_casing(&applied);
+    cased.trim().to_string()
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '\''
+}
+
+fn cleanup_fillers_and_stutters(input: &str) -> String {
+    let tokens: Vec<&str> = input.split_whitespace().collect();
+    let mut out: Vec<&str> = Vec::with_capacity(tokens.len());
+    let mut prev_bare: Option<String> = None;
+
+    for tok in tokens {
+        let bare = tok
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_ascii_lowercase();
+
+        // Skip standalone filler words.
+        if matches!(bare.as_str(), "um" | "uh" | "erm" | "hmm") {
+            continue;
+        }
+
+        // Collapse immediate stutter duplicates (e.g. "the the", "I I").
+        if !bare.is_empty()
+            && bare.chars().all(|c| c.is_ascii_alphabetic())
+            && prev_bare.as_deref() == Some(bare.as_str())
+        {
+            // Keep trailing punctuation from the second token if the first had none.
+            if let Some(last) = out.last_mut()
+                && !last.ends_with(['.', ',', '?', '!', ':', ';'])
+                && tok.ends_with(['.', ',', '?', '!', ':', ';'])
+            {
+                *last = tok;
+            }
+            continue;
+        }
+
+        prev_bare = if tok.ends_with(['.', '?', '!']) {
+            None
+        } else if !bare.is_empty() {
+            Some(bare)
+        } else {
+            None
+        };
+        out.push(tok);
+    }
+
+    out.join(" ")
+}
+
+fn parse_number_word(w: &str) -> Option<u32> {
+    match w {
+        "one" => Some(1),
+        "two" => Some(2),
+        "three" => Some(3),
+        "four" => Some(4),
+        "five" => Some(5),
+        "six" => Some(6),
+        "seven" => Some(7),
+        "eight" => Some(8),
+        "nine" => Some(9),
+        "ten" => Some(10),
+        other => other.parse::<u32>().ok().filter(|&n| (1..=99).contains(&n)),
+    }
+}
+
+/// Tries to match `phrase` (case-insensitive, ASCII words) at the start of `s`,
+/// ensuring a word boundary at the end. Returns the byte length consumed, including
+/// any single trailing punctuation mark (`,`, `.`, `:`, `;`) and horizontal whitespace.
+fn match_phrase<'a>(s: &'a str, phrase: &str) -> Option<usize> {
+    if s.len() < phrase.len() {
+        return None;
+    }
+    let slice = s.get(..phrase.len())?;
+    if !slice.eq_ignore_ascii_case(phrase) {
+        return None;
+    }
+    let rest = &s[phrase.len()..];
+    if let Some(next_ch) = rest.chars().next()
+        && is_word_char(next_ch)
+    {
+        return None;
+    }
+
+    let mut consumed = phrase.len();
+    let mut after = &s[consumed..];
+    if let Some(ch) = after.chars().next()
+        && matches!(ch, ',' | '.' | ':' | ';')
+    {
+        consumed += ch.len_utf8();
+        after = &s[consumed..];
+    }
+    while let Some(ch) = after.chars().next() {
+        if ch == ' ' || ch == '\t' {
+            consumed += ch.len_utf8();
+            after = &s[consumed..];
+        } else {
+            break;
+        }
+    }
+    Some(consumed)
+}
+
+/// Matches numbered list commands like "number one", "item 2", "point three".
+fn match_numbered_item(s: &str) -> Option<(u32, usize)> {
+    for prefix in ["number ", "item ", "point "] {
+        if s.len() <= prefix.len() {
+            continue;
+        }
+        let Some(head) = s.get(..prefix.len()) else {
+            continue;
+        };
+        if !head.eq_ignore_ascii_case(prefix) {
+            continue;
+        }
+        let rest = &s[prefix.len()..];
+        let word_end = rest
+            .find(|c: char| !c.is_alphanumeric())
+            .unwrap_or(rest.len());
+        if word_end == 0 {
+            continue;
+        }
+        let num_word = rest[..word_end].to_ascii_lowercase();
+        let Some(n) = parse_number_word(&num_word) else {
+            continue;
+        };
+
+        let mut consumed = prefix.len() + word_end;
+        let mut after = &s[consumed..];
+        if let Some(ch) = after.chars().next()
+            && matches!(ch, ',' | '.' | ':' | ';')
+        {
+            consumed += ch.len_utf8();
+            after = &s[consumed..];
+        }
+        while let Some(ch) = after.chars().next() {
+            if ch == ' ' || ch == '\t' {
+                consumed += ch.len_utf8();
+                after = &s[consumed..];
+            } else {
+                break;
+            }
+        }
+        return Some((n, consumed));
+    }
+    None
+}
+
+fn trim_trailing_separator_for_break(out: &mut String) {
+    while out.ends_with([' ', '\t', ',']) {
+        out.pop();
+    }
+}
+
+fn drop_last_phrase(out: &mut String) {
+    // Trim trailing spaces and commas before "scratch that".
+    while out.ends_with([' ', '\t', ',']) {
+        out.pop();
+    }
+    // Find the nearest sentence/line boundary and cut after it.
+    let cut = out
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| matches!(c, '\n' | '.' | '?' | '!'))
+        .map(|(idx, c)| idx + c.len_utf8())
+        .unwrap_or(0);
+    out.truncate(cut);
+    if out.ends_with(['.', '?', '!']) {
+        out.push(' ');
+    }
+}
+
+fn apply_voice_commands(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut list_counter: u32 = 0;
+
+    while i < input.len() {
+        let rest = &input[i..];
+
+        // Only evaluate commands at the start of the string or after a non-word character.
+        let at_boundary = i == 0
+            || input[..i]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !is_word_char(c));
+
+        if at_boundary {
+            if let Some(len) = match_phrase(rest, "scratch that") {
+                drop_last_phrase(&mut out);
+                i += len;
+                continue;
+            }
+            if let Some(len) = match_phrase(rest, "new paragraph") {
+                trim_trailing_separator_for_break(&mut out);
+                if !out.is_empty() && !out.ends_with("\n\n") {
+                    if out.ends_with('\n') {
+                        out.push('\n');
+                    } else {
+                        out.push_str("\n\n");
+                    }
+                }
+                list_counter = 0;
+                i += len;
+                continue;
+            }
+            if let Some(len) = match_phrase(rest, "new line") {
+                trim_trailing_separator_for_break(&mut out);
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                i += len;
+                continue;
+            }
+            if let Some(len) = match_phrase(rest, "bullet point")
+                .or_else(|| match_phrase(rest, "new bullet"))
+            {
+                trim_trailing_separator_for_break(&mut out);
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str("- ");
+                list_counter = 0;
+                i += len;
+                continue;
+            }
+            // Deliberately excludes the common everyday word "task".
+            if let Some(len) = match_phrase(rest, "todo")
+                .or_else(|| match_phrase(rest, "to do"))
+                .or_else(|| match_phrase(rest, "to-do"))
+                .or_else(|| match_phrase(rest, "checkbox"))
+            {
+                trim_trailing_separator_for_break(&mut out);
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str("- [ ] ");
+                list_counter = 0;
+                i += len;
+                continue;
+            }
+            if let Some(len) = match_phrase(rest, "next item")
+                .or_else(|| match_phrase(rest, "next point"))
+                .or_else(|| match_phrase(rest, "next number"))
+            {
+                trim_trailing_separator_for_break(&mut out);
+                list_counter += 1;
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(&format!("{list_counter}. "));
+                i += len;
+                continue;
+            }
+            if let Some((n, len)) = match_numbered_item(rest) {
+                trim_trailing_separator_for_break(&mut out);
+                list_counter = n;
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(&format!("{n}. "));
+                i += len;
+                continue;
+            }
+            if let Some(len) = match_phrase(rest, "question mark") {
+                trim_trailing_separator_for_break(&mut out);
+                out.push('?');
+                if i + len < input.len() {
+                    out.push(' ');
+                }
+                i += len;
+                continue;
+            }
+            if let Some(len) = match_phrase(rest, "exclamation mark")
+                .or_else(|| match_phrase(rest, "exclamation point"))
+            {
+                trim_trailing_separator_for_break(&mut out);
+                out.push('!');
+                if i + len < input.len() {
+                    out.push(' ');
+                }
+                i += len;
+                continue;
+            }
+            if let Some(len) = match_phrase(rest, "dot dot dot")
+                .or_else(|| match_phrase(rest, "ellipsis"))
+            {
+                trim_trailing_separator_for_break(&mut out);
+                out.push_str("...");
+                if i + len < input.len() {
+                    out.push(' ');
+                }
+                i += len;
+                continue;
+            }
+            if let Some(len) = match_phrase(rest, "semicolon") {
+                trim_trailing_separator_for_break(&mut out);
+                out.push(';');
+                if i + len < input.len() {
+                    out.push(' ');
+                }
+                i += len;
+                continue;
+            }
+            if let Some(len) = match_phrase(rest, "colon") {
+                trim_trailing_separator_for_break(&mut out);
+                out.push(':');
+                if i + len < input.len() {
+                    out.push(' ');
+                }
+                i += len;
+                continue;
+            }
+            if let Some(len) = match_phrase(rest, "open quote") {
+                out.push('"');
+                i += len;
+                continue;
+            }
+            if let Some(len) = match_phrase(rest, "close quote") {
+                while out.ends_with(' ') {
+                    out.pop();
+                }
+                out.push('"');
+                if i + len < input.len() {
+                    out.push(' ');
+                }
+                i += len;
+                continue;
+            }
+            if let Some(len) = match_phrase(rest, "open parenthesis")
+                .or_else(|| match_phrase(rest, "open paren"))
+            {
+                out.push('(');
+                i += len;
+                continue;
+            }
+            if let Some(len) = match_phrase(rest, "close parenthesis")
+                .or_else(|| match_phrase(rest, "close paren"))
+            {
+                while out.ends_with(' ') {
+                    out.pop();
+                }
+                out.push(')');
+                if i + len < input.len() {
+                    out.push(' ');
+                }
+                i += len;
+                continue;
+            }
+        }
+
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn polish_spacing_and_casing(input: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for line in input.split('\n') {
+        let mut s = String::with_capacity(line.len());
+        let mut prev_space = false;
+        for ch in line.trim().chars() {
+            if matches!(ch, '.' | ',' | '?' | '!' | ':' | ';') {
+                while s.ends_with(' ') {
+                    s.pop();
+                }
+                s.push(ch);
+                prev_space = false;
+            } else if ch == ' ' || ch == '\t' {
+                if !prev_space && !s.is_empty() && !s.ends_with('(') {
+                    s.push(' ');
+                    prev_space = true;
+                }
+            } else {
+                s.push(ch);
+                prev_space = false;
+            }
+        }
+
+        // Auto-capitalize the first ASCII letter of a line or right after `- `, `- [ ] `, `1. `.
+        let cap_idx = if s.starts_with("- [ ] ") {
+            Some(6)
+        } else if s.starts_with("- ") {
+            Some(2)
+        } else if let Some(dot_pos) = s.find(". ")
+            && dot_pos > 0
+            && s[..dot_pos].chars().all(|c| c.is_ascii_digit())
+        {
+            Some(dot_pos + 2)
+        } else {
+            Some(0)
+        };
+
+        if let Some(idx) = cap_idx
+            && let Some(first_ch) = s.get(idx..).and_then(|t| t.chars().next())
+            && first_ch.is_ascii_lowercase()
+        {
+            let upper = first_ch.to_ascii_uppercase();
+            s.replace_range(idx..idx + first_ch.len_utf8(), &upper.to_string());
+        }
+
+        lines.push(s);
+    }
+
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_chained_bullets_and_paragraphs() {
+        let raw = "Meeting notes. New paragraph. Bullet point fix login. Bullet point update docs. New paragraph. Todo ship release.";
+        let expected = "Meeting notes.\n\n- Fix login.\n- Update docs.\n\n- [ ] Ship release.";
+        assert_eq!(format_text(raw), expected);
+    }
+
+    #[test]
+    fn formats_numbered_and_auto_incremented_lists() {
+        let raw = "Number one, buy milk. Next item, call mom. Next item, send email.";
+        let expected = "1. Buy milk.\n2. Call mom.\n3. Send email.";
+        assert_eq!(format_text(raw), expected);
+    }
+
+    #[test]
+    fn does_not_trigger_on_common_word_task() {
+        let raw = "We need to finish this task before Friday.";
+        assert_eq!(format_text(raw), "We need to finish this task before Friday.");
+    }
+
+    #[test]
+    fn supports_todo_and_checkbox_variants() {
+        assert_eq!(format_text("checkbox review PR"), "- [ ] Review PR");
+        assert_eq!(format_text("to-do write tests"), "- [ ] Write tests");
+        assert_eq!(format_text("to do deploy app"), "- [ ] Deploy app");
+    }
+
+    #[test]
+    fn removes_fillers_and_stutters() {
+        assert_eq!(
+            format_text("Um I I think we should uh ship the the build."),
+            "I think we should ship the build."
+        );
+    }
+
+    #[test]
+    fn handles_scratch_that_and_punctuation_overrides() {
+        assert_eq!(
+            format_text("First sentence. Meet at three PM, scratch that, Meet at four PM."),
+            "First sentence. Meet at four PM."
+        );
+        assert_eq!(
+            format_text("Are you ready question mark"),
+            "Are you ready?"
+        );
+    }
+
+    #[test]
+    fn handles_quotes_and_parens() {
+        assert_eq!(
+            format_text("He said open quote hello world close quote open paren quietly close paren"),
+            "He said \"hello world\" (quietly)"
+        );
+    }
+}

@@ -90,6 +90,7 @@ pub enum EngineCmd {
         lang_mode: String,
         lid_langs: Vec<String>,
         output_mode: OutputMode,
+        smart_format: bool,
     },
     Preload(String),
     Shutdown,
@@ -283,8 +284,14 @@ pub fn spawn_worker(
                         lang_mode,
                         lid_langs,
                         output_mode,
+                        smart_format,
                     } => match engine.transcribe(&audio, &lang_mode, &lid_langs) {
-                        Ok((text, lang)) => {
+                        Ok((raw_text, lang)) => {
+                            let text = if smart_format && !raw_text.is_empty() {
+                                crate::format::format_text(&raw_text)
+                            } else {
+                                raw_text
+                            };
                             if !text.is_empty()
                                 && let Err(err) = output::deliver_text(&text, output_mode)
                             {

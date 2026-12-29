@@ -4,6 +4,7 @@ mod audio;
 mod bootstrap;
 mod config;
 mod engine;
+mod format;
 mod hotkey;
 mod output;
 mod ui;
