@@ -709,7 +709,7 @@ version = "0.1.0"
 
 [[package]]
 name = "tinyasr-dictate"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "cpal",
  "flate2",

@@ -1,6 +1,6 @@
 [package]
 name = "tinyasr-dictate"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 license = "MIT"
 description = "Ultra-lightweight native Windows x64 dictation app powered by Telegram TinyASR"
