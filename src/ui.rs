@@ -5,31 +5,34 @@ use std::sync::mpsc::Sender;
 
 use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, CreateFontW,
-    CreatePen, CreateSolidBrush, DIB_RGB_COLORS, DeleteObject, Ellipse, HBRUSH, HFONT, HGDIOBJ,
-    PS_SOLID, SelectObject,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CreateBitmap,
+    CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen,
+    CreateRoundRectRgn, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, DrawTextW,
+    Ellipse, EndPaint, FillRect, HBRUSH, HFONT, HGDIOBJ, InvalidateRect, PAINTSTRUCT, PS_SOLID,
+    RoundRect, SRCCOPY, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
+    DT_LEFT, DT_SINGLELINE, DT_VCENTER,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING,
     CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CreateIconIndirect, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
     ES_AUTOHSCROLL, ES_READONLY, GetCursorPos, GetMessageW, GetSystemMetrics, HICON, HMENU,
-    HWND_TOPMOST, ICONINFO, IDC_ARROW, LoadCursorW, LWA_COLORKEY, MENU_ITEM_FLAGS, MF_CHECKED,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PostQuitMessage, RegisterClassExW,
-    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowPos, SetWindowTextW, ShowWindow,
-    SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SystemParametersInfoW, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
-    WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WNDCLASSEXW, WS_CAPTION,
-    WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_GROUP, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    HWND_TOPMOST, ICON_BIG, ICON_SMALL, ICONINFO, IDC_ARROW, KillTimer, LWA_ALPHA, LoadCursorW,
+    MENU_ITEM_FLAGS, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PostQuitMessage,
+    RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SW_HIDE, SW_SHOW,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow,
+    SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage,
+    WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_RBUTTONUP,
+    WM_SETFONT, WM_SETICON, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_GROUP, WS_POPUP,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
-use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
-    Shell_NotifyIconW,
-};
-use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, FillRect, PAINTSTRUCT};
 
 use crate::audio::Recorder;
 use crate::config::{Config, OutputMode, TalkMode, lang_display_name, vk_to_name};
@@ -61,11 +64,11 @@ const IDC_BTN_CANCEL: isize = 2008;
 const BST_CHECKED: usize = 1;
 const COLOR_BTNFACE_BRUSH: isize = 15 + 1;
 
-const DOT_SIZE: i32 = 24;
-const DOT_COLORKEY: COLORREF = 0x00FF_00FF; // Magenta (BGR)
-const COLOR_IDLE: (u8, u8, u8) = (0x2A, 0x9D, 0x8F); // Teal
-const COLOR_RECORDING: (u8, u8, u8) = (0xE6, 0x39, 0x46); // Red
-const COLOR_TRANSCRIBING: (u8, u8, u8) = (0xF4, 0xA2, 0x61); // Amber
+// Floating dictation pill dimensions & animation
+const PILL_W: i32 = 152;
+const PILL_H: i32 = 34;
+const TIMER_ANIM_ID: usize = 1;
+const TIMER_ANIM_MS: u32 = 75;
 
 const TRAY_ICON_ID: u32 = 1;
 
@@ -76,10 +79,17 @@ enum AppStatus {
     Transcribing,
 }
 
+#[derive(Clone, Copy)]
+enum IconGlyph {
+    Mic { fg: (u8, u8, u8), accent: (u8, u8, u8) },
+    Dots { fg: (u8, u8, u8) },
+}
+
 struct AppState {
     config: Config,
     lang_options: Vec<String>,
     status: AppStatus,
+    anim_tick: u32,
     recorder: Option<Recorder>,
     worker_tx: Sender<EngineCmd>,
     hinstance: HINSTANCE,
@@ -90,6 +100,7 @@ struct AppState {
     icon_rec: HICON,
     icon_busy: HICON,
     font: HFONT,
+    pill_font: HFONT,
     pending_vk: u32,
     capturing_key: bool,
     last_info: String,
@@ -101,6 +112,10 @@ thread_local! {
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
 pub fn run(
@@ -122,6 +137,27 @@ pub fn run(
     let dot_class = wide("TinyAsrDictateDot");
     let settings_class = wide("TinyAsrDictateSettings");
 
+    let icon_idle = create_app_icon(
+        (0x12, 0x26, 0x2E),
+        IconGlyph::Mic {
+            fg: (0xF2, 0xF7, 0xF8),
+            accent: (0x3D, 0xD5, 0xB8),
+        },
+    );
+    let icon_rec = create_app_icon(
+        (0xD9, 0x2D, 0x42),
+        IconGlyph::Mic {
+            fg: (0xFF, 0xFF, 0xFF),
+            accent: (0xFF, 0xC8, 0xCE),
+        },
+    );
+    let icon_busy = create_app_icon(
+        (0xD9, 0x82, 0x2B),
+        IconGlyph::Dots {
+            fg: (0xFF, 0xFF, 0xFF),
+        },
+    );
+
     unsafe {
         let wc_main = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -130,12 +166,12 @@ pub fn run(
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinstance,
-            hIcon: ptr::null_mut(),
+            hIcon: icon_idle,
             hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
             hbrBackground: ptr::null_mut(),
             lpszMenuName: ptr::null(),
             lpszClassName: main_class.as_ptr(),
-            hIconSm: ptr::null_mut(),
+            hIconSm: icon_idle,
         };
         RegisterClassExW(&wc_main);
 
@@ -162,12 +198,12 @@ pub fn run(
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinstance,
-            hIcon: ptr::null_mut(),
+            hIcon: icon_idle,
             hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
             hbrBackground: COLOR_BTNFACE_BRUSH as HBRUSH,
             lpszMenuName: ptr::null(),
             lpszClassName: settings_class.as_ptr(),
-            hIconSm: ptr::null_mut(),
+            hIconSm: icon_idle,
         };
         RegisterClassExW(&wc_settings);
 
@@ -192,25 +228,25 @@ pub fn run(
         let dot_hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED,
             dot_class.as_ptr(),
-            wide("TinyASR Dot").as_ptr(),
+            wide("TinyASR Dictate Pill").as_ptr(),
             WS_POPUP,
             0,
             0,
-            DOT_SIZE,
-            DOT_SIZE,
+            PILL_W,
+            PILL_H,
             ptr::null_mut(),
             ptr::null_mut(),
             hinstance,
             ptr::null(),
         );
         if !dot_hwnd.is_null() {
-            SetLayeredWindowAttributes(dot_hwnd, DOT_COLORKEY, 0, LWA_COLORKEY);
+            let rgn = CreateRoundRectRgn(0, 0, PILL_W + 1, PILL_H + 1, PILL_H, PILL_H);
+            SetWindowRgn(dot_hwnd, rgn, 0);
+            SetLayeredWindowAttributes(dot_hwnd, 0, 238, LWA_ALPHA);
         }
 
-        let font = create_ui_font();
-        let icon_idle = create_circle_icon(COLOR_IDLE);
-        let icon_rec = create_circle_icon(COLOR_RECORDING);
-        let icon_busy = create_circle_icon(COLOR_TRANSCRIBING);
+        let font = create_ui_font(-13, 400);
+        let pill_font = create_ui_font(-13, 600);
 
         let pending_vk = config.hotkey_vk;
         APP_STATE.with(|cell| {
@@ -218,6 +254,7 @@ pub fn run(
                 config,
                 lang_options,
                 status: AppStatus::Idle,
+                anim_tick: 0,
                 recorder: None,
                 worker_tx,
                 hinstance,
@@ -228,6 +265,7 @@ pub fn run(
                 icon_rec,
                 icon_busy,
                 font,
+                pill_font,
                 pending_vk,
                 capturing_key: false,
                 last_info: String::new(),
@@ -254,15 +292,15 @@ fn with_state<R>(f: impl FnOnce(&mut AppState) -> R) -> Option<R> {
     APP_STATE.with(|cell| cell.borrow_mut().as_mut().map(f))
 }
 
-fn create_ui_font() -> HFONT {
+fn create_ui_font(height: i32, weight: i32) -> HFONT {
     let face = wide("Segoe UI");
     unsafe {
         CreateFontW(
-            -13,
+            height,
             0,
             0,
             0,
-            400,
+            weight,
             0,
             0,
             0,
@@ -276,8 +314,39 @@ fn create_ui_font() -> HFONT {
     }
 }
 
-fn create_circle_icon(rgb: (u8, u8, u8)) -> HICON {
-    let size = 16i32;
+fn rounded_rect_sdf(x: f32, y: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let dx = (x - cx).abs() - (hx - r);
+    let dy = (y - cy).abs() - (hy - r);
+    let ox = dx.max(0.0);
+    let oy = dy.max(0.0);
+    (ox * ox + oy * oy).sqrt() + dx.max(dy).min(0.0) - r
+}
+
+fn blend_rgba(dst: &mut u32, r: u8, g: u8, b: u8, alpha: f32) {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.001 {
+        return;
+    }
+    let da = ((*dst >> 24) & 0xFF) as f32 / 255.0;
+    let dr = ((*dst >> 16) & 0xFF) as f32;
+    let dg = ((*dst >> 8) & 0xFF) as f32;
+    let db = (*dst & 0xFF) as f32;
+
+    let out_a = a + da * (1.0 - a);
+    if out_a <= 0.001 {
+        *dst = 0;
+        return;
+    }
+    let out_r = ((r as f32 * a + dr * da * (1.0 - a)) / out_a).clamp(0.0, 255.0) as u32;
+    let out_g = ((g as f32 * a + dg * da * (1.0 - a)) / out_a).clamp(0.0, 255.0) as u32;
+    let out_b = ((b as f32 * a + db * da * (1.0 - a)) / out_a).clamp(0.0, 255.0) as u32;
+    let oa = (out_a * 255.0).clamp(0.0, 255.0) as u32;
+    *dst = (oa << 24) | (out_r << 16) | (out_g << 8) | out_b;
+}
+
+/// Generates a crisp 32x32 anti-aliased app badge icon (zero external assets).
+fn create_app_icon(bg: (u8, u8, u8), glyph: IconGlyph) -> HICON {
+    let size = 32i32;
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -297,27 +366,60 @@ fn create_circle_icon(rgb: (u8, u8, u8)) -> HICON {
 
     unsafe {
         let mut bits: *mut core::ffi::c_void = ptr::null_mut();
-        let hbm_color = CreateDIBSection(ptr::null_mut(), &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+        let hbm_color =
+            CreateDIBSection(ptr::null_mut(), &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
         if !hbm_color.is_null() && !bits.is_null() {
             let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (size * size) as usize);
-            let cx = 7.5f32;
-            let cy = 7.5f32;
+            pixels.fill(0);
+            let center = (size as f32 - 1.0) * 0.5;
+
             for y in 0..size {
                 for x in 0..size {
-                    let dx = x as f32 - cx;
-                    let dy = y as f32 - cy;
-                    let dist = (dx * dx + dy * dy).sqrt();
-                    let pixel = if dist <= 6.2 {
-                        let (r, g, b) = rgb;
-                        (0xFFu32 << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
-                    } else if dist <= 7.2 {
-                        // Subtle dark outline for contrast on light and dark taskbars.
-                        let alpha = ((7.2 - dist) * 255.0).clamp(0.0, 255.0) as u32;
-                        (alpha << 24) | 0x001A_1A1A
-                    } else {
-                        0x0000_0000
-                    };
-                    pixels[(y * size + x) as usize] = pixel;
+                    let fx = x as f32;
+                    let fy = y as f32;
+                    let p = &mut pixels[(y * size + x) as usize];
+
+                    // Rounded-square badge background
+                    let d_bg = rounded_rect_sdf(fx, fy, center, center, 14.2, 14.2, 7.2);
+                    let a_bg = (0.5 - d_bg).clamp(0.0, 1.0);
+                    blend_rgba(p, bg.0, bg.1, bg.2, a_bg);
+
+                    // Subtle crisp inner rim
+                    let rim = (1.0 - (d_bg + 0.5).abs()).clamp(0.0, 1.0) * 0.22;
+                    blend_rgba(p, 0xFF, 0xFF, 0xFF, rim * a_bg);
+
+                    match glyph {
+                        IconGlyph::Mic { fg, accent } => {
+                            // Mic capsule (centered vertically around y=12.5)
+                            let d_cap = rounded_rect_sdf(fx, fy, center, 12.2, 3.6, 6.2, 3.6);
+                            let a_cap = (0.55 - d_cap).clamp(0.0, 1.0);
+                            blend_rgba(p, fg.0, fg.1, fg.2, a_cap);
+
+                            // Cradle arc beneath capsule
+                            let dx = fx - center;
+                            let dy = fy - 14.2;
+                            let r_arc = (dx * dx + dy * dy).sqrt();
+                            if fy >= 13.0 {
+                                let d_arc = (r_arc - 6.6).abs() - 1.05;
+                                let a_arc = (0.55 - d_arc).clamp(0.0, 1.0);
+                                blend_rgba(p, accent.0, accent.1, accent.2, a_arc);
+                            }
+
+                            // Stem
+                            let d_stem = rounded_rect_sdf(fx, fy, center, 22.8, 1.05, 2.6, 0.6);
+                            blend_rgba(p, accent.0, accent.1, accent.2, (0.55 - d_stem).clamp(0.0, 1.0));
+
+                            // Base
+                            let d_base = rounded_rect_sdf(fx, fy, center, 25.0, 4.5, 1.05, 1.0);
+                            blend_rgba(p, accent.0, accent.1, accent.2, (0.55 - d_base).clamp(0.0, 1.0));
+                        }
+                        IconGlyph::Dots { fg } => {
+                            for dx_dot in [-7.0f32, 0.0, 7.0] {
+                                let d = ((fx - (center + dx_dot)).powi(2) + (fy - center).powi(2)).sqrt() - 2.3;
+                                blend_rgba(p, fg.0, fg.1, fg.2, (0.55 - d).clamp(0.0, 1.0));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -353,7 +455,7 @@ fn build_tooltip(state: &AppState) -> String {
     let key = vk_to_name(state.config.hotkey_vk);
     let status = match state.status {
         AppStatus::Idle => "Ready",
-        AppStatus::Recording => "Recording...",
+        AppStatus::Recording => "Listening...",
         AppStatus::Transcribing => "Transcribing...",
     };
     let mut s = format!(
@@ -409,16 +511,18 @@ fn remove_tray_icon(st: &AppState) {
     }
 }
 
-fn position_and_show_dot(st: &AppState) {
+fn position_and_show_pill(st: &mut AppState) {
     if st.dot_hwnd.is_null() {
         return;
     }
     unsafe {
         match st.status {
             AppStatus::Idle => {
+                KillTimer(st.dot_hwnd, TIMER_ANIM_ID);
                 ShowWindow(st.dot_hwnd, SW_HIDE);
             }
             AppStatus::Recording | AppStatus::Transcribing => {
+                st.anim_tick = 0;
                 let mut wa: RECT = zeroed();
                 let ok = SystemParametersInfoW(
                     SPI_GETWORKAREA,
@@ -427,25 +531,26 @@ fn position_and_show_dot(st: &AppState) {
                     0,
                 );
                 let (x, y) = if ok != 0 {
-                    let cx = (wa.left + wa.right - DOT_SIZE) / 2;
-                    let by = wa.bottom - DOT_SIZE - 18;
+                    let cx = (wa.left + wa.right - PILL_W) / 2;
+                    let by = wa.bottom - PILL_H - 18;
                     (cx, by)
                 } else {
                     let sx = GetSystemMetrics(SM_CXSCREEN);
                     let sy = GetSystemMetrics(SM_CYSCREEN);
-                    ((sx - DOT_SIZE) / 2, sy - DOT_SIZE - 64)
+                    ((sx - PILL_W) / 2, sy - PILL_H - 64)
                 };
                 SetWindowPos(
                     st.dot_hwnd,
                     HWND_TOPMOST,
                     x,
                     y,
-                    DOT_SIZE,
-                    DOT_SIZE,
+                    PILL_W,
+                    PILL_H,
                     SWP_NOACTIVATE | SWP_NOSIZE | SWP_SHOWWINDOW,
                 );
                 ShowWindow(st.dot_hwnd, SW_SHOWNOACTIVATE);
-                windows_sys::Win32::Graphics::Gdi::InvalidateRect(st.dot_hwnd, ptr::null(), 1);
+                SetTimer(st.dot_hwnd, TIMER_ANIM_ID, TIMER_ANIM_MS, None);
+                InvalidateRect(st.dot_hwnd, ptr::null(), 0);
             }
         }
     }
@@ -454,7 +559,7 @@ fn position_and_show_dot(st: &AppState) {
 fn set_status(st: &mut AppState, status: AppStatus) {
     st.status = status;
     update_tray_icon(st);
-    position_and_show_dot(st);
+    position_and_show_pill(st);
 }
 
 fn start_recording(st: &mut AppState) {
@@ -583,6 +688,19 @@ fn open_settings_dialog(st: &mut AppState) {
             return;
         }
         st.settings_hwnd = hwnd;
+
+        windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+            hwnd,
+            WM_SETICON,
+            ICON_SMALL as WPARAM,
+            st.icon_idle as LPARAM,
+        );
+        windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+            hwnd,
+            WM_SETICON,
+            ICON_BIG as WPARAM,
+            st.icon_idle as LPARAM,
+        );
 
         let font = st.font;
         let apply_font = |ctrl: HWND| {
@@ -900,6 +1018,7 @@ unsafe extern "system" fn main_wnd_proc(
                 remove_tray_icon(st);
                 if !st.dot_hwnd.is_null() {
                     unsafe {
+                        KillTimer(st.dot_hwnd, TIMER_ANIM_ID);
                         DestroyWindow(st.dot_hwnd);
                     }
                 }
@@ -921,6 +1040,9 @@ unsafe extern "system" fn main_wnd_proc(
                     if !st.font.is_null() {
                         DeleteObject(st.font as HGDIOBJ);
                     }
+                    if !st.pill_font.is_null() {
+                        DeleteObject(st.pill_font as HGDIOBJ);
+                    }
                 }
             });
             unsafe {
@@ -940,35 +1062,151 @@ unsafe extern "system" fn dot_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => 1,
+        WM_TIMER => {
+            if wparam == TIMER_ANIM_ID {
+                with_state(|st| {
+                    st.anim_tick = st.anim_tick.wrapping_add(1);
+                });
+                unsafe {
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+            }
+            0
+        }
         WM_PAINT => unsafe {
             let mut ps: PAINTSTRUCT = zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
-            let bg_brush = CreateSolidBrush(DOT_COLORKEY);
+
+            // Double-buffered paint for crisp, flicker-free animation.
+            let mem_dc = CreateCompatibleDC(hdc);
+            let mem_bmp = CreateCompatibleBitmap(hdc, PILL_W, PILL_H);
+            let old_bmp = SelectObject(mem_dc, mem_bmp as HGDIOBJ);
+
             let rc = RECT {
                 left: 0,
                 top: 0,
-                right: DOT_SIZE,
-                bottom: DOT_SIZE,
+                right: PILL_W,
+                bottom: PILL_H,
             };
-            FillRect(hdc, &rc, bg_brush);
-            DeleteObject(bg_brush as HGDIOBJ);
 
-            let status = with_state(|st| st.status).unwrap_or(AppStatus::Idle);
-            let (r, g, b) = match status {
-                AppStatus::Recording => COLOR_RECORDING,
-                AppStatus::Transcribing => COLOR_TRANSCRIBING,
-                AppStatus::Idle => COLOR_IDLE,
-            };
-            let color: COLORREF = (r as u32) | ((g as u32) << 8) | ((b as u32) << 16);
-            let dot_brush = CreateSolidBrush(color);
-            let ring_pen = CreatePen(PS_SOLID, 2, 0x001E_1E1E);
-            let old_brush = SelectObject(hdc, dot_brush as HGDIOBJ);
-            let old_pen = SelectObject(hdc, ring_pen as HGDIOBJ);
-            Ellipse(hdc, 2, 2, DOT_SIZE - 2, DOT_SIZE - 2);
-            SelectObject(hdc, old_brush);
-            SelectObject(hdc, old_pen);
-            DeleteObject(dot_brush as HGDIOBJ);
-            DeleteObject(ring_pen as HGDIOBJ);
+            let bg_brush = CreateSolidBrush(rgb(0x16, 0x18, 0x1D));
+            let border_pen = CreatePen(PS_SOLID, 1, rgb(0x36, 0x3B, 0x46));
+            FillRect(mem_dc, &rc, bg_brush);
+            let old_brush = SelectObject(mem_dc, bg_brush as HGDIOBJ);
+            let old_pen = SelectObject(mem_dc, border_pen as HGDIOBJ);
+            RoundRect(mem_dc, 0, 0, PILL_W, PILL_H, PILL_H, PILL_H);
+            SelectObject(mem_dc, old_brush);
+            SelectObject(mem_dc, old_pen);
+            DeleteObject(bg_brush as HGDIOBJ);
+            DeleteObject(border_pen as HGDIOBJ);
+
+            let (status, tick, pill_font) = with_state(|st| {
+                (st.status, st.anim_tick, st.pill_font)
+            })
+            .unwrap_or((AppStatus::Idle, 0, ptr::null_mut()));
+
+            let t = tick as f32 * 0.45;
+            match status {
+                AppStatus::Recording => {
+                    // Animated crimson waveform bars
+                    let bar_brush = CreateSolidBrush(rgb(0xFF, 0x4D, 0x5A));
+                    let no_pen = CreatePen(PS_SOLID, 1, rgb(0xFF, 0x4D, 0x5A));
+                    let ob = SelectObject(mem_dc, bar_brush as HGDIOBJ);
+                    let op = SelectObject(mem_dc, no_pen as HGDIOBJ);
+                    for i in 0..4 {
+                        let phase = t + i as f32 * 1.1;
+                        let wave = (phase.sin() * 0.5 + 0.5) * 10.0;
+                        let bh = (5.0 + wave).round() as i32;
+                        let bx = 18 + i * 6;
+                        let by = (PILL_H - bh) / 2;
+                        RoundRect(mem_dc, bx, by, bx + 3, by + bh, 3, 3);
+                    }
+                    SelectObject(mem_dc, ob);
+                    SelectObject(mem_dc, op);
+                    DeleteObject(bar_brush as HGDIOBJ);
+                    DeleteObject(no_pen as HGDIOBJ);
+
+                    SetBkMode(mem_dc, TRANSPARENT as i32);
+                    SetTextColor(mem_dc, rgb(0xF3, 0xF4, 0xF6));
+                    let old_font = if !pill_font.is_null() {
+                        SelectObject(mem_dc, pill_font as HGDIOBJ)
+                    } else {
+                        ptr::null_mut()
+                    };
+                    let mut text_rc = RECT {
+                        left: 48,
+                        top: 0,
+                        right: PILL_W - 12,
+                        bottom: PILL_H,
+                    };
+                    let mut label = wide("Listening...");
+                    DrawTextW(
+                        mem_dc,
+                        label.as_mut_ptr(),
+                        -1,
+                        &mut text_rc,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    );
+                    if !old_font.is_null() {
+                        SelectObject(mem_dc, old_font);
+                    }
+                }
+                AppStatus::Transcribing => {
+                    // Pulsing amber progress dots
+                    let active = (tick / 3) % 3;
+                    for i in 0..3 {
+                        let is_lit = i == active;
+                        let color = if is_lit {
+                            rgb(0xFF, 0xB8, 0x4D)
+                        } else {
+                            rgb(0x6B, 0x56, 0x35)
+                        };
+                        let brush = CreateSolidBrush(color);
+                        let pen = CreatePen(PS_SOLID, 1, color);
+                        let ob = SelectObject(mem_dc, brush as HGDIOBJ);
+                        let op = SelectObject(mem_dc, pen as HGDIOBJ);
+                        let dx = 16 + i as i32 * 8;
+                        let cy = PILL_H / 2;
+                        let r = if is_lit { 3 } else { 2 };
+                        Ellipse(mem_dc, dx - r, cy - r, dx + r, cy + r);
+                        SelectObject(mem_dc, ob);
+                        SelectObject(mem_dc, op);
+                        DeleteObject(brush as HGDIOBJ);
+                        DeleteObject(pen as HGDIOBJ);
+                    }
+
+                    SetBkMode(mem_dc, TRANSPARENT as i32);
+                    SetTextColor(mem_dc, rgb(0xF3, 0xF4, 0xF6));
+                    let old_font = if !pill_font.is_null() {
+                        SelectObject(mem_dc, pill_font as HGDIOBJ)
+                    } else {
+                        ptr::null_mut()
+                    };
+                    let mut text_rc = RECT {
+                        left: 44,
+                        top: 0,
+                        right: PILL_W - 10,
+                        bottom: PILL_H,
+                    };
+                    let mut label = wide("Transcribing...");
+                    DrawTextW(
+                        mem_dc,
+                        label.as_mut_ptr(),
+                        -1,
+                        &mut text_rc,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    );
+                    if !old_font.is_null() {
+                        SelectObject(mem_dc, old_font);
+                    }
+                }
+                AppStatus::Idle => {}
+            }
+
+            BitBlt(hdc, 0, 0, PILL_W, PILL_H, mem_dc, 0, 0, SRCCOPY);
+            SelectObject(mem_dc, old_bmp);
+            DeleteObject(mem_bmp as HGDIOBJ);
+            DeleteDC(mem_dc);
 
             EndPaint(hwnd, &ps);
             0

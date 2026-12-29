@@ -16,13 +16,12 @@ Ships configured for **English** out of the box, with dynamic support for **all 
   - **Auto-Paste (Clipboard)** — saves and restores your clipboard (most reliable for Unicode scripts).
   - **Direct Type (`SendInput`)** — types directly via `KEYEVENTF_UNICODE` without touching the clipboard.
   - **Copy to Clipboard Only** — leaves the transcript on the clipboard for manual pasting.
-- **Minimal native UI:** System tray icon (teal = ready, red = recording, amber = transcribing), compact native Settings dialog, and a click-through floating recording dot when active.
+- **Minimal native UI:** Custom microphone tray icon (slate-teal = ready, crimson = listening, amber = transcribing), compact native Settings dialog, and a sleek click-through floating pill (**Listening...** with animated waveform / **Transcribing...** with pulsing dots) when active.
 
 ## Quick Start
 
 1. Download **`tinyasr-dictate-win64.zip`** from the latest [Releases](https://github.com/YouFoundJK/TinyASR-dictationApp/releases) page and extract it.
 2. Launch **`tinyasr-dictate.exe`** — English (`en-ru-uk.tzf`) and Silero VAD (`silero_vad.onnx`) are already bundled, so it works offline right away.
-   *(If you download the standalone `tinyasr-dictate.exe`, it automatically downloads English + Silero VAD on first launch.)*
 3. Hold **`F8`** to talk (release to transcribe). Right-click the tray icon and choose **Settings...** to change your hotkey, talk mode, language, or text output mode.
 
 ## Adding More Languages
@@ -80,7 +79,7 @@ Measured with `cargo test --release -- --nocapture` (`verify_models_swap_and_ram
 Release binaries include `SHA256SUMS.txt` and GitHub build provenance attestations. Verify with the [GitHub CLI](https://cli.github.com/):
 
 ```powershell
-gh attestation verify tinyasr-dictate.exe -R YouFoundJK/TinyASR-dictationApp
+gh attestation verify tinyasr-dictate-win64.zip -R YouFoundJK/TinyASR-dictationApp
 ```
 
 ## Building from Source
