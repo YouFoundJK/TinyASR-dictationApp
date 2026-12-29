@@ -80,3 +80,10 @@ On Windows with MSVC + Windows SDK (or MinGW-w64 via `rust-toolchain.toml`):
 cargo build --release
 cargo test --release -- --nocapture
 ```
+
+## License
+
+TinyASR Dictate is licensed under the [MIT License](LICENSE).
+
+- Vendored `tinyasr` (`vendor/tinyasr`) and the Telegram TinyASR model weights remain under the **Apache License 2.0** (see `vendor/tinyasr/LICENSE`).
+- Silero VAD (`silero_vad.onnx`) is licensed under the **MIT License**.
