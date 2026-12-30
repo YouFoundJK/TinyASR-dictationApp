@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "GitHub Release tag for the draft release (e.g. v1.1.0). Leave empty to skip staging a draft release."
+        description: "GitHub Release tag for the draft release (e.g. v1.2.0). Leave empty to skip staging a draft release."
         required: false
-        default: "v1.1.0"
+        default: "v1.2.0"
         type: string
 
 permissions:

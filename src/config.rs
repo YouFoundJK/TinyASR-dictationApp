@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyNameTextW, MAPVK_VK_TO_VSC, MapVirtualKeyW};
 
+use crate::debug_log::DebugLogLevel;
+
 pub const DEFAULT_HOTKEY_VK: u32 = 0x77; // VK_F8
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,7 +103,10 @@ pub struct Config {
     pub output_mode: OutputMode,
     pub smart_format: bool,
     pub auto_pause_media: bool,
-    pub debug_log: bool,
+    pub hands_free_idle_sleep_mins: u32,
+    pub hands_free_strict_speaker_gate: bool,
+    pub debug_log: DebugLogLevel,
+    pub show_result_pill: bool,
     pub flow_launcher_enabled: bool,
     pub flow_launcher_hotkey: String,
     pub flow_launcher_wake_words: Vec<String>,
@@ -122,7 +127,10 @@ impl Default for Config {
             output_mode: OutputMode::AutoPaste,
             smart_format: true,
             auto_pause_media: true,
-            debug_log: false,
+            hands_free_idle_sleep_mins: 25,
+            hands_free_strict_speaker_gate: false,
+            debug_log: DebugLogLevel::Off,
+            show_result_pill: true,
             flow_launcher_enabled: true,
             flow_launcher_hotkey: crate::launcher::DEFAULT_FLOW_HOTKEY.to_string(),
             flow_launcher_wake_words: crate::launcher::default_wake_words(),
@@ -203,9 +211,24 @@ impl Config {
                             cfg.auto_pause_media = b;
                         }
                     }
-                    "debug_log" => {
+                    "hands_free_idle_sleep_mins" => {
+                        if let Ok(m) = v.parse::<u32>() {
+                            cfg.hands_free_idle_sleep_mins = m.min(1440);
+                        }
+                    }
+                    "hands_free_strict_speaker_gate" => {
                         if let Some(b) = parse_bool(v) {
-                            cfg.debug_log = b;
+                            cfg.hands_free_strict_speaker_gate = b;
+                        }
+                    }
+                    "debug_log" => {
+                        if let Some(lvl) = DebugLogLevel::from_str(v) {
+                            cfg.debug_log = lvl;
+                        }
+                    }
+                    "show_result_pill" => {
+                        if let Some(b) = parse_bool(v) {
+                            cfg.show_result_pill = b;
                         }
                     }
                     "flow_launcher_enabled" => {
@@ -301,7 +324,10 @@ impl Config {
              output_mode={}\n\
              smart_format={}\n\
              auto_pause_media={}\n\
+             hands_free_idle_sleep_mins={}\n\
+             hands_free_strict_speaker_gate={}\n\
              debug_log={}\n\
+             show_result_pill={}\n\
              flow_launcher_enabled={}\n\
              flow_launcher_hotkey={}\n\
              flow_launcher_wake_words={}\n\
@@ -315,7 +341,10 @@ impl Config {
             self.output_mode.as_str(),
             self.smart_format,
             self.auto_pause_media,
-            self.debug_log,
+            self.hands_free_idle_sleep_mins,
+            self.hands_free_strict_speaker_gate,
+            self.debug_log.as_str(),
+            self.show_result_pill,
             self.flow_launcher_enabled,
             self.flow_launcher_hotkey,
             self.flow_launcher_wake_words.join(","),
@@ -632,13 +661,13 @@ mod tests {
         let input = "\
             hotkey_vk=0x77\n\
             flow_launcher_enabled=true\n\
-            flow_launcher_wake_words=hey jarvis,hey launcher\n\
+            flow_launcher_wake_words=hey system,hey launcher\n\
             \n\
             [commands]\n\
             ssh prod = > ssh root@prod.example.com\n\
             open notes = obsidian\n";
         let cfg = Config::parse_str(input);
-        assert_eq!(cfg.flow_launcher_wake_words, vec!["hey jarvis", "hey launcher"]);
+        assert_eq!(cfg.flow_launcher_wake_words, vec!["hey system", "hey launcher"]);
         assert!(cfg.raw_commands_section.contains("ssh prod = > ssh root@prod.example.com"));
         let serialized = cfg.serialize(None);
         assert!(serialized.contains("[commands]"));
@@ -655,10 +684,13 @@ mod tests {
         assert_eq!(cfg.output_mode, OutputMode::AutoPaste);
         assert!(cfg.smart_format);
         assert!(cfg.auto_pause_media);
-        assert!(!cfg.debug_log);
+        assert_eq!(cfg.hands_free_idle_sleep_mins, 25);
+        assert!(!cfg.hands_free_strict_speaker_gate);
+        assert_eq!(cfg.debug_log, DebugLogLevel::Off);
+        assert!(cfg.show_result_pill);
         assert!(cfg.flow_launcher_enabled);
         assert_eq!(cfg.flow_launcher_hotkey, "Alt+S");
-        assert_eq!(cfg.flow_launcher_wake_words, vec!["hey jarvis", "hey launcher"]);
+        assert_eq!(cfg.flow_launcher_wake_words, vec!["hey system", "hey launcher"]);
         assert!(cfg.raw_commands_section.contains("vscode here"));
     }
 
@@ -674,6 +706,8 @@ mod tests {
         let cfg = Config::default();
         assert_eq!(cfg.lang_mode, "auto");
         assert!(cfg.auto_pause_media);
-        assert!(!cfg.debug_log);
+        assert_eq!(cfg.hands_free_idle_sleep_mins, 25);
+        assert!(!cfg.hands_free_strict_speaker_gate);
+        assert_eq!(cfg.debug_log, DebugLogLevel::Off);
     }
 }

@@ -49,6 +49,8 @@ pub enum ControlCmd {
     WakeUpListener,
     Sleep,
     ShowVoiceCommands,
+    PressEnter,
+    PressEscape,
 }
 
 /// Detects standalone voice control commands before formatting or typing.
@@ -68,12 +70,30 @@ pub fn detect_control_command(raw_text: &str) -> Option<ControlCmd> {
         }
     }
     let norm = norm.trim_end();
-    match norm {
-        "wake up listener" => Some(ControlCmd::WakeUpListener),
-        "stop listening" | "go to sleep" => Some(ControlCmd::Sleep),
-        "show voice commands" | "voice commands help" => Some(ControlCmd::ShowVoiceCommands),
-        _ => None,
+    if norm == "wake up listener" {
+        return Some(ControlCmd::WakeUpListener);
     }
+    if matches!(norm, "stop listening" | "go to sleep") {
+        return Some(ControlCmd::Sleep);
+    }
+    if matches!(norm, "show voice commands" | "voice commands help") {
+        return Some(ControlCmd::ShowVoiceCommands);
+    }
+    if crate::phonetic::matches_standalone_phrase(
+        norm,
+        &["press enter", "hit enter", "send prompt", "submit now"],
+        crate::phonetic::STRICT_CMD_THRESHOLD,
+    ) {
+        return Some(ControlCmd::PressEnter);
+    }
+    if crate::phonetic::matches_standalone_phrase(
+        norm,
+        &["press escape", "hit escape"],
+        crate::phonetic::STRICT_CMD_THRESHOLD,
+    ) {
+        return Some(ControlCmd::PressEscape);
+    }
+    None
 }
 
 struct PendingJobGuard<'a> {
@@ -163,6 +183,7 @@ pub enum EngineCmd {
         flow_launcher_enabled: bool,
         flow_launcher_hotkey: String,
         flow_launcher_wake_words: Vec<String>,
+        skip_paste_if_plain: bool,
         source: TranscribeSource,
     },
     CheckEou {
@@ -372,6 +393,7 @@ pub fn spawn_worker(
     notify_hwnd: Arc<AtomicIsize>,
     debug_logger: Arc<DebugLogger>,
     pending_hf_jobs: Arc<AtomicUsize>,
+    chatter_strikes: Arc<AtomicUsize>,
 ) -> (Sender<EngineCmd>, thread::JoinHandle<()>) {
     let (tx, rx) = mpsc::channel::<EngineCmd>();
 
@@ -423,6 +445,7 @@ pub fn spawn_worker(
                         flow_launcher_enabled,
                         flow_launcher_hotkey,
                         flow_launcher_wake_words,
+                        skip_paste_if_plain,
                         source,
                     } => {
                         let _guard = PendingJobGuard {
@@ -434,6 +457,7 @@ pub fn spawn_worker(
                             Ok((raw_text, lang)) => {
                                 let infer_ms = t0.elapsed().as_millis();
                                 if let Some(cmd) = detect_control_command(&raw_text) {
+                                    chatter_strikes.store(0, Ordering::Release);
                                     match cmd {
                                         ControlCmd::WakeUpListener => {
                                             hf_needs_leading_space = false;
@@ -479,6 +503,54 @@ pub fn spawn_worker(
                                                 String::new(),
                                             );
                                         }
+                                        ControlCmd::PressEnter => {
+                                            hf_needs_leading_space = false;
+                                            let res = output::send_enter();
+                                            debug_logger.log(
+                                                "VOICE_CMD",
+                                                &format!(
+                                                    "cmd=press_enter source={} infer_ms={infer_ms} ok={}",
+                                                    source.as_str(),
+                                                    res.is_ok()
+                                                ),
+                                            );
+                                            match res {
+                                                Ok(()) => post_status(
+                                                    notify_hwnd.load(Ordering::Acquire),
+                                                    STATUS_DONE,
+                                                    "[CMD] Enter".to_string(),
+                                                ),
+                                                Err(err) => post_status(
+                                                    notify_hwnd.load(Ordering::Acquire),
+                                                    STATUS_ERROR,
+                                                    err,
+                                                ),
+                                            }
+                                        }
+                                        ControlCmd::PressEscape => {
+                                            hf_needs_leading_space = false;
+                                            let res = output::send_escape();
+                                            debug_logger.log(
+                                                "VOICE_CMD",
+                                                &format!(
+                                                    "cmd=press_escape source={} infer_ms={infer_ms} ok={}",
+                                                    source.as_str(),
+                                                    res.is_ok()
+                                                ),
+                                            );
+                                            match res {
+                                                Ok(()) => post_status(
+                                                    notify_hwnd.load(Ordering::Acquire),
+                                                    STATUS_DONE,
+                                                    "[CMD] Escape".to_string(),
+                                                ),
+                                                Err(err) => post_status(
+                                                    notify_hwnd.load(Ordering::Acquire),
+                                                    STATUS_ERROR,
+                                                    err,
+                                                ),
+                                            }
+                                        }
                                     }
                                     continue;
                                 }
@@ -491,6 +563,33 @@ pub fn spawn_worker(
                                         )
                                 {
                                     hf_needs_leading_space = false;
+                                    chatter_strikes.store(0, Ordering::Release);
+                                    if let Some(action) =
+                                        crate::launcher::detect_direct_action(&spoken_cmd)
+                                    {
+                                        let res = crate::launcher::execute_direct_action(&action);
+                                        debug_logger.log(
+                                            "DIRECT_ACTION",
+                                            &format!(
+                                                "source={} infer_ms={infer_ms} ok={}",
+                                                source.as_str(),
+                                                res.is_ok()
+                                            ),
+                                        );
+                                        match res {
+                                            Ok(label) => post_status(
+                                                notify_hwnd.load(Ordering::Acquire),
+                                                STATUS_DONE,
+                                                format!("[CMD] {label}"),
+                                            ),
+                                            Err(err) => post_status(
+                                                notify_hwnd.load(Ordering::Acquire),
+                                                STATUS_ERROR,
+                                                err,
+                                            ),
+                                        }
+                                        continue;
+                                    }
                                     match command_table.resolve(&spoken_cmd) {
                                         Ok(resolved) => {
                                             let hk = crate::launcher::LauncherHotkey::parse(
@@ -547,9 +646,43 @@ pub fn spawn_worker(
                                     raw_text
                                 };
                                 let chars = text.chars().count();
+                                if source == TranscribeSource::HandsFree
+                                    && skip_paste_if_plain
+                                    && !text.is_empty()
+                                {
+                                    hf_needs_leading_space = false;
+                                    let strikes = chatter_strikes.fetch_add(1, Ordering::AcqRel) + 1;
+                                    debug_logger.log(
+                                        "PASTE_SKIPPED",
+                                        &format!(
+                                            "reason=non_text_window infer_ms={infer_ms} chars={chars} strikes={strikes}"
+                                        ),
+                                    );
+                                    if strikes >= 3 {
+                                        debug_logger.log(
+                                            "HANDS_FREE_AUTO_SLEEP",
+                                            "reason=room_chatter",
+                                        );
+                                        post_status(
+                                            notify_hwnd.load(Ordering::Acquire),
+                                            STATUS_DISARM_HANDS_FREE,
+                                            "Hands-Free auto-slept (room chatter)".to_string(),
+                                        );
+                                    } else {
+                                        post_status(
+                                            notify_hwnd.load(Ordering::Acquire),
+                                            STATUS_DONE,
+                                            "[SKIP] No text box focused".to_string(),
+                                        );
+                                    }
+                                    continue;
+                                }
                                 let leading_space = source == TranscribeSource::HandsFree
                                     && hf_needs_leading_space
                                     && output_mode != OutputMode::Clipboard;
+                                if !text.is_empty() {
+                                    chatter_strikes.store(0, Ordering::Release);
+                                }
                                 if !text.is_empty()
                                     && let Err(err) =
                                         output::deliver_text_ex(&text, output_mode, leading_space)
@@ -610,7 +743,7 @@ pub fn spawn_worker(
     (tx, handle)
 }
 
-fn post_status(hwnd_raw: isize, code: usize, message: String) {
+pub(crate) fn post_status(hwnd_raw: isize, code: usize, message: String) {
     let hwnd = hwnd_raw as HWND;
     if hwnd.is_null() {
         return;
@@ -757,6 +890,47 @@ mod tests {
             detect_control_command("Please show voice commands later"),
             None
         );
+        assert_eq!(
+            detect_control_command("Press enter."),
+            Some(ControlCmd::PressEnter)
+        );
+        assert_eq!(
+            detect_control_command("Hit enter"),
+            Some(ControlCmd::PressEnter)
+        );
+        assert_eq!(
+            detect_control_command("Press Ender."),
+            Some(ControlCmd::PressEnter)
+        );
+        assert_eq!(
+            detect_control_command("Press Endar"),
+            Some(ControlCmd::PressEnter)
+        );
+        assert_eq!(
+            detect_control_command("Heat Ender"),
+            Some(ControlCmd::PressEnter)
+        );
+        assert_eq!(
+            detect_control_command("Send prompt."),
+            Some(ControlCmd::PressEnter)
+        );
+        assert_eq!(
+            detect_control_command("Submit now."),
+            Some(ControlCmd::PressEnter)
+        );
+        assert_eq!(
+            detect_control_command("Press escape!"),
+            Some(ControlCmd::PressEscape)
+        );
+        assert_eq!(
+            detect_control_command("Hit escape"),
+            Some(ControlCmd::PressEscape)
+        );
+        assert_eq!(
+            detect_control_command("Then press enter to continue"),
+            None
+        );
+        assert_eq!(detect_control_command("enter"), None);
     }
 
     #[test]

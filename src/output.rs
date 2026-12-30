@@ -1,18 +1,26 @@
 use std::mem::size_of;
+use std::path::Path;
 use std::ptr;
 use std::thread;
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{GlobalFree, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
 };
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, SendInput, VK_CONTROL, VK_MEDIA_PLAY_PAUSE, VK_RETURN, VK_SHIFT,
+    GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, LASTINPUTINFO, SendInput, VK_CONTROL, VK_ESCAPE,
+    VK_MEDIA_PLAY_PAUSE, VK_RETURN, VK_SHIFT, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GUITHREADINFO, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
 };
 
 use crate::config::OutputMode;
@@ -59,9 +67,38 @@ pub fn deliver_text_ex(text: &str, mode: OutputMode, leading_space: bool) -> Res
 }
 
 pub fn send_media_play_pause() -> Result<(), String> {
+    send_extended_key(VK_MEDIA_PLAY_PAUSE)
+}
+
+pub fn send_volume_mute() -> Result<(), String> {
+    send_extended_key(VK_VOLUME_MUTE)
+}
+
+pub fn send_volume_steps(up: bool, steps: u32) -> Result<(), String> {
+    let vk = if up { VK_VOLUME_UP } else { VK_VOLUME_DOWN };
+    let count = steps.clamp(1, 50) as usize;
+    let mut inputs = Vec::with_capacity(count * 2);
+    for _ in 0..count {
+        inputs.push(make_key_input(vk, 0, KEYEVENTF_EXTENDEDKEY));
+        inputs.push(make_key_input(vk, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP));
+    }
+    let sent = unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            size_of::<INPUT>() as i32,
+        )
+    };
+    if sent != inputs.len() as u32 {
+        return Err("SendInput failed for volume keys".to_string());
+    }
+    Ok(())
+}
+
+pub fn send_enter() -> Result<(), String> {
     let inputs = [
-        make_key_input(VK_MEDIA_PLAY_PAUSE, 0, KEYEVENTF_EXTENDEDKEY),
-        make_key_input(VK_MEDIA_PLAY_PAUSE, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+        make_key_input(VK_RETURN, 0, 0),
+        make_key_input(VK_RETURN, 0, KEYEVENTF_KEYUP),
     ];
     let sent = unsafe {
         SendInput(
@@ -71,7 +108,43 @@ pub fn send_media_play_pause() -> Result<(), String> {
         )
     };
     if sent != inputs.len() as u32 {
-        return Err("SendInput failed for VK_MEDIA_PLAY_PAUSE".to_string());
+        return Err("SendInput failed for Enter".to_string());
+    }
+    Ok(())
+}
+
+pub fn send_escape() -> Result<(), String> {
+    let inputs = [
+        make_key_input(VK_ESCAPE, 0, 0),
+        make_key_input(VK_ESCAPE, 0, KEYEVENTF_KEYUP),
+    ];
+    let sent = unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            size_of::<INPUT>() as i32,
+        )
+    };
+    if sent != inputs.len() as u32 {
+        return Err("SendInput failed for Escape".to_string());
+    }
+    Ok(())
+}
+
+fn send_extended_key(vk: u16) -> Result<(), String> {
+    let inputs = [
+        make_key_input(vk, 0, KEYEVENTF_EXTENDEDKEY),
+        make_key_input(vk, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+    ];
+    let sent = unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            size_of::<INPUT>() as i32,
+        )
+    };
+    if sent != inputs.len() as u32 {
+        return Err("SendInput failed for extended media key".to_string());
     }
     Ok(())
 }
@@ -232,4 +305,172 @@ fn send_unicode_text(text: &str) -> Result<(), String> {
         return Err("SendInput failed while typing Unicode text".to_string());
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusKind {
+    TextInput,
+    NonText,
+    Unknown,
+}
+
+pub fn classify_focus_names(
+    has_caret: bool,
+    focus_class: &str,
+    fg_class: &str,
+    process_name: &str,
+) -> FocusKind {
+    if has_caret {
+        return FocusKind::TextInput;
+    }
+    let focus_lower = focus_class.to_ascii_lowercase();
+    if focus_lower.starts_with("edit") || focus_lower.starts_with("richedit") {
+        return FocusKind::TextInput;
+    }
+    match fg_class {
+        "ConsoleWindowClass"
+        | "CASCADIA_HOSTING_WINDOW_CLASS"
+        | "mintty"
+        | "VirtualConsoleClass" => return FocusKind::TextInput,
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "CabinetWClass" => {
+            return FocusKind::NonText;
+        }
+        _ => {}
+    }
+    let proc_lower = process_name.to_ascii_lowercase();
+    if proc_lower == "flow.launcher.exe" {
+        return FocusKind::TextInput;
+    }
+    if matches!(
+        proc_lower.as_str(),
+        "vlc.exe"
+            | "mpv.exe"
+            | "wmplayer.exe"
+            | "video.ui.exe"
+            | "microsoft.photos.exe"
+            | "photosapp.exe"
+            | "spotify.exe"
+    ) {
+        return FocusKind::NonText;
+    }
+    FocusKind::Unknown
+}
+
+fn window_class_name(hwnd: windows_sys::Win32::Foundation::HWND) -> String {
+    if hwnd.is_null() {
+        return String::new();
+    }
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+fn process_file_name(pid: u32) -> String {
+    if pid == 0 {
+        return String::new();
+    }
+    unsafe {
+        let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if proc.is_null() {
+            return String::new();
+        }
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(proc, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(proc);
+        if ok == 0 || len == 0 {
+            return String::new();
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        Path::new(&full)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string()
+    }
+}
+
+pub fn detect_focus_kind() -> FocusKind {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return FocusKind::NonText;
+        }
+        let mut pid: u32 = 0;
+        let tid = GetWindowThreadProcessId(fg, &mut pid);
+        let mut gui: GUITHREADINFO = std::mem::zeroed();
+        gui.cbSize = size_of::<GUITHREADINFO>() as u32;
+        let (has_caret, focus_class) = if GetGUIThreadInfo(tid, &mut gui) != 0 {
+            (!gui.hwndCaret.is_null(), window_class_name(gui.hwndFocus))
+        } else {
+            (false, String::new())
+        };
+        let fg_class = window_class_name(fg);
+        let proc_name = process_file_name(pid);
+        classify_focus_names(has_caret, &focus_class, &fg_class, &proc_name)
+    }
+}
+
+pub fn last_user_input_tick() -> Option<u32> {
+    unsafe {
+        let mut info: LASTINPUTINFO = std::mem::zeroed();
+        info.cbSize = size_of::<LASTINPUTINFO>() as u32;
+        if GetLastInputInfo(&mut info) != 0 {
+            Some(info.dwTime)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_focus_windows_conservatively() {
+        assert_eq!(
+            classify_focus_names(true, "", "SomeApp", "app.exe"),
+            FocusKind::TextInput
+        );
+        assert_eq!(
+            classify_focus_names(false, "Edit", "Notepad", "notepad.exe"),
+            FocusKind::TextInput
+        );
+        assert_eq!(
+            classify_focus_names(false, "RichEditD2DPT", "Notepad", "notepad.exe"),
+            FocusKind::TextInput
+        );
+        assert_eq!(
+            classify_focus_names(false, "", "CASCADIA_HOSTING_WINDOW_CLASS", "WindowsTerminal.exe"),
+            FocusKind::TextInput
+        );
+        assert_eq!(
+            classify_focus_names(false, "", "HwndWrapper[Flow.Launcher;;]", "Flow.Launcher.exe"),
+            FocusKind::TextInput
+        );
+        assert_eq!(
+            classify_focus_names(false, "", "Progman", "explorer.exe"),
+            FocusKind::NonText
+        );
+        assert_eq!(
+            classify_focus_names(false, "DirectUIHWND", "CabinetWClass", "explorer.exe"),
+            FocusKind::NonText
+        );
+        assert_eq!(
+            classify_focus_names(false, "", "Qt5QWindowIcon", "vlc.exe"),
+            FocusKind::NonText
+        );
+        assert_eq!(
+            classify_focus_names(false, "", "Chrome_WidgetWin_1", "chrome.exe"),
+            FocusKind::Unknown
+        );
+        assert_eq!(
+            classify_focus_names(false, "", "Chrome_WidgetWin_1", "Code.exe"),
+            FocusKind::Unknown
+        );
+    }
 }

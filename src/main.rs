@@ -10,6 +10,7 @@ mod handsfree;
 mod hotkey;
 mod launcher;
 mod output;
+mod phonetic;
 mod ui;
 
 use std::ptr;
@@ -91,12 +92,14 @@ fn main() {
     let notify_hwnd = Arc::new(AtomicIsize::new(0));
     let debug_logger = Arc::new(debug_log::DebugLogger::new(cfg.debug_log));
     let pending_hf_jobs = Arc::new(AtomicUsize::new(0));
+    let chatter_strikes = Arc::new(AtomicUsize::new(0));
     let (worker_tx, worker_handle) = engine::spawn_worker(
         models_dir.clone(),
         cfg.threads,
         Arc::clone(&notify_hwnd),
         Arc::clone(&debug_logger),
         Arc::clone(&pending_hf_jobs),
+        Arc::clone(&chatter_strikes),
     );
 
     let mut hwnd_raw: isize = 0;
@@ -109,6 +112,7 @@ fn main() {
         Arc::clone(&notify_hwnd),
         Arc::clone(&debug_logger),
         Arc::clone(&pending_hf_jobs),
+        Arc::clone(&chatter_strikes),
         &mut hwnd_raw,
     ) {
         Ok(h) => h,

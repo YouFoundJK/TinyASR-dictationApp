@@ -22,11 +22,11 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 use crate::config::{Config, OutputMode};
 use crate::output;
+use crate::phonetic::{DEFAULT_ENTITY_THRESHOLD, best_fuzzy_match, words_phonetically_equal};
 
 pub const DEFAULT_FLOW_HOTKEY: &str = "Alt+S";
 const FLOW_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const FLOW_POLL_TIMEOUT: Duration = Duration::from_millis(500);
-const FUZZY_THRESHOLD: f32 = 0.72;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LauncherHotkey {
@@ -128,12 +128,12 @@ fn parse_key_token(token: &str) -> Option<u16> {
 }
 
 pub fn default_wake_words() -> Vec<String> {
-    vec!["hey jarvis".to_string(), "hey launcher".to_string()]
+    vec!["hey system".to_string(), "hey launcher".to_string()]
 }
 
-/// Strictly matches configured wake phrases word-for-word at the start of `raw_text`
-/// (case-insensitive, allowing punctuation/whitespace between words and after the wake phrase).
-/// Bare `"Jarvis, ..."` will NOT match when the configured wake phrase is `"hey jarvis"`.
+/// Strictly matches configured wake phrases word-for-word (with exact or phonetic equality)
+/// at the start of `raw_text`, allowing punctuation/whitespace between words and after the phrase.
+/// Bare `"System, ..."` will NOT match when the configured wake phrase is `"hey system"`.
 pub fn extract_launcher_query(raw_text: &str, wake_words: &[String]) -> Option<String> {
     let trimmed = raw_text.trim_start_matches(|c: char| {
         c.is_whitespace() || matches!(c, ',' | ':' | ';' | '-' | '.' | '!' | '?')
@@ -150,7 +150,7 @@ pub fn extract_launcher_query(raw_text: &str, wake_words: &[String]) -> Option<S
         if wake_tokens.is_empty() {
             continue;
         }
-        if let Some(rest) = strip_prefix_phrase(trimmed, &wake_tokens) {
+        if let Some(rest) = strip_prefix_phrase_phonetic(trimmed, &wake_tokens) {
             let cleaned = rest
                 .trim_start_matches(|c: char| {
                     c.is_whitespace() || matches!(c, ',' | ':' | ';' | '-' | '.' | '!' | '?')
@@ -165,6 +165,27 @@ pub fn extract_launcher_query(raw_text: &str, wake_words: &[String]) -> Option<S
         }
     }
 
+    None
+}
+
+fn strip_prefix_phrase_phonetic<'a>(text: &'a str, tokens: &[&str]) -> Option<&'a str> {
+    let mut rest = text;
+    for (idx, token) in tokens.iter().enumerate() {
+        let sep_idx = rest.find(|c: char| {
+            c.is_whitespace() || matches!(c, ',' | ':' | ';' | '-' | '.' | '!' | '?')
+        })?;
+        let head = &rest[..sep_idx];
+        if !words_phonetically_equal(head, token) {
+            return None;
+        }
+        let next = rest[sep_idx..].trim_start_matches(|ch: char| {
+            ch.is_whitespace() || matches!(ch, ',' | ':' | ';' | '-' | '.' | '!' | '?')
+        });
+        if idx + 1 == tokens.len() {
+            return Some(next);
+        }
+        rest = next;
+    }
     None
 }
 
@@ -630,150 +651,6 @@ fn discover_known_folders() -> Vec<(String, String)> {
         .into_iter()
         .map(|(k, folder)| (k.to_string(), profile.join(folder).to_string_lossy().into_owned()))
         .collect()
-}
-
-// ---------------------------------------------------------------------------
-// Closed-set Phonetic + Fuzzy Entity Matcher
-// ---------------------------------------------------------------------------
-
-fn normalize_entity_text(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for word in input.split(|c: char| !c.is_alphanumeric()) {
-        if word.is_empty() {
-            continue;
-        }
-        let lower = word.to_ascii_lowercase();
-        let mapped = match lower.as_str() {
-            "zero" => "0",
-            "one" => "1",
-            "two" => "2",
-            "three" => "3",
-            "four" => "4",
-            "five" => "5",
-            "six" => "6",
-            "seven" => "7",
-            "eight" => "8",
-            "nine" => "9",
-            _ => lower.as_str(),
-        };
-        out.push_str(mapped);
-    }
-    out
-}
-
-fn phonetic_key(input: &str) -> String {
-    let norm = normalize_entity_text(input);
-    let mut step = String::with_capacity(norm.len());
-    let chars: Vec<char> = norm.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        let next = chars.get(i + 1).copied();
-        match (c, next) {
-            ('c', Some('h')) => {
-                step.push('k');
-                i += 2;
-            }
-            ('p', Some('h')) => {
-                step.push('f');
-                i += 2;
-            }
-            ('c', _) | ('q', _) => {
-                step.push('k');
-                i += 1;
-            }
-            ('x', _) => {
-                step.push('k');
-                step.push('s');
-                i += 1;
-            }
-            ('z', _) => {
-                step.push('s');
-                i += 1;
-            }
-            _ => {
-                step.push(c);
-                i += 1;
-            }
-        }
-    }
-
-    let mut out = String::with_capacity(step.len());
-    let mut prev: Option<char> = None;
-    for (idx, ch) in step.chars().enumerate() {
-        if prev == Some(ch) {
-            continue;
-        }
-        prev = Some(ch);
-        if idx > 0 && matches!(ch, 'a' | 'e' | 'i' | 'o' | 'u' | 'y') {
-            continue;
-        }
-        out.push(ch);
-    }
-    out
-}
-
-fn levenshtein_sim(a: &str, b: &str) -> f32 {
-    if a == b {
-        return 1.0;
-    }
-    let ac: Vec<char> = a.chars().collect();
-    let bc: Vec<char> = b.chars().collect();
-    let max_len = ac.len().max(bc.len());
-    if max_len == 0 {
-        return 1.0;
-    }
-    let mut prev: Vec<usize> = (0..=bc.len()).collect();
-    let mut curr = vec![0usize; bc.len() + 1];
-    for (i, &ca) in ac.iter().enumerate() {
-        curr[0] = i + 1;
-        for (j, &cb) in bc.iter().enumerate() {
-            let cost = if ca == cb { 0 } else { 1 };
-            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
-        }
-        std::mem::swap(&mut prev, &mut curr);
-    }
-    1.0 - (prev[bc.len()] as f32 / max_len as f32)
-}
-
-pub fn best_fuzzy_match<'a>(query: &str, candidates: &'a [String]) -> Option<&'a str> {
-    let q_norm = normalize_entity_text(query);
-    if q_norm.is_empty() {
-        return None;
-    }
-    let q_phon = phonetic_key(query);
-
-    let mut best: Option<(&'a str, f32, f32)> = None;
-    for cand in candidates {
-        let c_norm = normalize_entity_text(cand);
-        if c_norm.is_empty() {
-            continue;
-        }
-        if q_norm == c_norm {
-            return Some(cand.as_str());
-        }
-        let text_sim = levenshtein_sim(&q_norm, &c_norm);
-        let c_phon = phonetic_key(cand);
-        let phon_sim = if !q_phon.is_empty() && !c_phon.is_empty() {
-            levenshtein_sim(&q_phon, &c_phon)
-        } else {
-            0.0
-        };
-        let score = text_sim.max(phon_sim);
-        if score >= FUZZY_THRESHOLD {
-            let replace = match best {
-                None => true,
-                Some((_, best_score, best_text)) => {
-                    score > best_score + 0.001
-                        || ((score - best_score).abs() <= 0.001 && text_sim > best_text)
-                }
-            };
-            if replace {
-                best = Some((cand.as_str(), score, text_sim));
-            }
-        }
-    }
-    best.map(|(c, _, _)| c)
 }
 
 // ---------------------------------------------------------------------------
@@ -1340,8 +1217,7 @@ fn sort_rules(rules: &mut [CommandRule]) {
     });
 }
 
-fn match_rules(rules: &[CommandRule], spoken: &str) -> Option<String> {
-    let cleaned = spoken.trim();
+fn match_rules_exact_or_param(rules: &[CommandRule], cleaned: &str) -> Option<String> {
     if cleaned.is_empty() {
         return None;
     }
@@ -1359,6 +1235,20 @@ fn match_rules(rules: &[CommandRule], spoken: &str) -> Option<String> {
                 return Some(rule.template.replace(ph.as_str(), arg));
             }
         }
+    }
+    None
+}
+
+fn match_rules(rules: &[CommandRule], spoken: &str) -> Option<String> {
+    let cleaned = spoken.trim();
+    if let Some(res) = match_rules_exact_or_param(rules, cleaned) {
+        return Some(res);
+    }
+    // Allow rules like `code here = ...` to match `"open code here"` or `"launch code here"` too.
+    if let Some(rest) =
+        strip_prefix_word(cleaned, "open").or_else(|| strip_prefix_word(cleaned, "launch"))
+    {
+        return match_rules_exact_or_param(rules, rest.trim());
     }
     None
 }
@@ -1430,7 +1320,7 @@ fn resolve_with_context(
     if let Some(target) = strip_prefix_word(cleaned, "ssh") {
         let target = target.trim();
         if !target.is_empty() {
-            let matched = best_fuzzy_match(target, &ctx.ssh_hosts)
+            let matched = best_fuzzy_match(target, &ctx.ssh_hosts, DEFAULT_ENTITY_THRESHOLD)
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| target.to_ascii_lowercase());
             return Ok(ResolvedCommand {
@@ -1453,7 +1343,7 @@ fn resolve_with_context(
             for (k, _) in &ctx.known_folders {
                 candidates.push(k.clone());
             }
-            if let Some(matched) = best_fuzzy_match(target, &candidates) {
+            if let Some(matched) = best_fuzzy_match(target, &candidates, DEFAULT_ENTITY_THRESHOLD) {
                 if let Some((_, path)) = ctx
                     .known_folders
                     .iter()
@@ -1600,6 +1490,127 @@ impl CommandTable {
         self.reload_if_changed();
         let mut cwd_fn = capture_active_explorer_dir;
         resolve_with_context(spoken_cmd, &self.user_rules, &self.ctx, &mut cwd_fn)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Direct OS / Media Actions (instant Win32 keys, no Flow Launcher needed)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DirectAction {
+    VolumeUp(u32),
+    VolumeDown(u32),
+    VolumeMute,
+    MediaPlayPause,
+}
+
+fn parse_volume_percent(s: &str) -> Option<u32> {
+    let cleaned = s
+        .trim()
+        .trim_end_matches('%')
+        .trim_end_matches("percent")
+        .trim()
+        .trim_start_matches("by ")
+        .trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let mapped = match cleaned {
+        "two" => "2",
+        "four" => "4",
+        "five" => "5",
+        "six" => "6",
+        "eight" => "8",
+        "ten" => "10",
+        "fifteen" => "15",
+        "twenty" | "tendy" => "20",
+        "twenty five" | "twenty-five" => "25",
+        "thirty" => "30",
+        "forty" => "40",
+        "fifty" => "50",
+        other => other,
+    };
+    let n = mapped.parse::<u32>().ok()?;
+    Some((n / 2).clamp(1, 50))
+}
+
+pub fn detect_direct_action(spoken_cmd: &str) -> Option<DirectAction> {
+    let norm = spoken_cmd
+        .trim()
+        .to_ascii_lowercase()
+        .trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?'))
+        .trim()
+        .to_string();
+    match norm.as_str() {
+        "mute" | "unmute" | "mute volume" | "unmute volume" | "toggle mute" => {
+            return Some(DirectAction::VolumeMute);
+        }
+        "play" | "pause" | "resume" | "play media" | "pause media" | "resume media" => {
+            return Some(DirectAction::MediaPlayPause);
+        }
+        _ => {}
+    }
+
+    for prefix in [
+        "turn volume up",
+        "increase volume",
+        "volume up",
+        "sound up",
+        "audio up",
+        "louder",
+    ] {
+        if norm == prefix {
+            return Some(DirectAction::VolumeUp(5));
+        }
+        if let Some(rest) = norm.strip_prefix(prefix)
+            && rest.starts_with(char::is_whitespace)
+            && let Some(steps) = parse_volume_percent(rest)
+        {
+            return Some(DirectAction::VolumeUp(steps));
+        }
+    }
+
+    for prefix in [
+        "turn volume down",
+        "decrease volume",
+        "volume down",
+        "sound down",
+        "audio down",
+        "quieter",
+    ] {
+        if norm == prefix {
+            return Some(DirectAction::VolumeDown(5));
+        }
+        if let Some(rest) = norm.strip_prefix(prefix)
+            && rest.starts_with(char::is_whitespace)
+            && let Some(steps) = parse_volume_percent(rest)
+        {
+            return Some(DirectAction::VolumeDown(steps));
+        }
+    }
+
+    None
+}
+
+pub fn execute_direct_action(action: &DirectAction) -> Result<String, String> {
+    match *action {
+        DirectAction::VolumeUp(steps) => {
+            output::send_volume_steps(true, steps)?;
+            Ok(format!("Volume +{}%", steps * 2))
+        }
+        DirectAction::VolumeDown(steps) => {
+            output::send_volume_steps(false, steps)?;
+            Ok(format!("Volume -{}%", steps * 2))
+        }
+        DirectAction::VolumeMute => {
+            output::send_volume_mute()?;
+            Ok("Mute / Unmute".to_string())
+        }
+        DirectAction::MediaPlayPause => {
+            output::send_media_play_pause()?;
+            Ok("Play / Pause".to_string())
+        }
     }
 }
 
@@ -1750,23 +1761,23 @@ mod tests {
     fn extracts_exact_multi_word_wake_phrases_only() {
         let wakes = default_wake_words();
         assert_eq!(
-            extract_launcher_query("Hey Jarvis, ssh chimera.", &wakes),
+            extract_launcher_query("Hey System, ssh chimera.", &wakes),
             Some("ssh chimera".to_string())
         );
         assert_eq!(
-            extract_launcher_query("Hey, Jarvis: open downloads!", &wakes),
-            Some("open downloads".to_string())
+            extract_launcher_query("Hay system, sound up twenty!", &wakes),
+            Some("sound up twenty".to_string())
         );
         assert_eq!(
             extract_launcher_query("Hey launcher, run ipconfig", &wakes),
             Some("run ipconfig".to_string())
         );
-        // Bare "Jarvis" must NOT match when configured wake phrase is "hey jarvis".
-        assert_eq!(extract_launcher_query("Jarvis, ssh chimera.", &wakes), None);
-        assert_eq!(extract_launcher_query("Jarvis, open Spotify.", &wakes), None);
-        assert_eq!(extract_launcher_query("Hey Jarvis.", &wakes), None);
+        // Bare "System" must NOT match when configured wake phrase is "hey system".
+        assert_eq!(extract_launcher_query("System, ssh chimera.", &wakes), None);
+        assert_eq!(extract_launcher_query("Hey Stephen, open Spotify.", &wakes), None);
+        assert_eq!(extract_launcher_query("Hey System.", &wakes), None);
         assert_eq!(
-            extract_launcher_query("I watched a movie and hey jarvis was funny", &wakes),
+            extract_launcher_query("I watched a movie and hey system was funny", &wakes),
             None
         );
     }
@@ -1780,11 +1791,26 @@ mod tests {
             "g1".to_string(),
             "CuniCluster".to_string(),
         ];
-        assert_eq!(best_fuzzy_match("camera", &hosts), Some("chimera"));
-        assert_eq!(best_fuzzy_match("kimera", &hosts), Some("chimera"));
-        assert_eq!(best_fuzzy_match("cuny cluster", &hosts), Some("CuniCluster"));
-        assert_eq!(best_fuzzy_match("g one", &hosts), Some("g1"));
-        assert_eq!(best_fuzzy_match("spotify", &hosts), None);
+        assert_eq!(
+            best_fuzzy_match("camera", &hosts, DEFAULT_ENTITY_THRESHOLD),
+            Some("chimera")
+        );
+        assert_eq!(
+            best_fuzzy_match("kimera", &hosts, DEFAULT_ENTITY_THRESHOLD),
+            Some("chimera")
+        );
+        assert_eq!(
+            best_fuzzy_match("cuny cluster", &hosts, DEFAULT_ENTITY_THRESHOLD),
+            Some("CuniCluster")
+        );
+        assert_eq!(
+            best_fuzzy_match("g one", &hosts, DEFAULT_ENTITY_THRESHOLD),
+            Some("g1")
+        );
+        assert_eq!(
+            best_fuzzy_match("spotify", &hosts, DEFAULT_ENTITY_THRESHOLD),
+            None
+        );
     }
 
     #[test]
@@ -1925,6 +1951,14 @@ mod tests {
                 rule_matched: true,
             })
         );
+        // Optional leading "open " / "launch " also matches custom [commands] rules
+        assert_eq!(
+            resolve_with_context("open cursor here", &user_rules, &ctx, &mut fake_cwd),
+            Ok(ResolvedCommand {
+                query: "> cursor \"D:\\Codes\\tinyASR\"".to_string(),
+                rule_matched: true,
+            })
+        );
         assert!(resolve_with_context("open vscode here", &user_rules, &ctx, &mut no_cwd).is_err());
         // Bonus plugins discovered from Flow Launcher Settings.json
         assert_eq!(
@@ -1957,6 +1991,60 @@ mod tests {
             parse_explorer_tab_title("Codes - File Explorer"),
             Some("Codes".to_string())
         );
+    }
+
+    #[test]
+    fn detects_direct_volume_and_media_actions() {
+        assert_eq!(
+            detect_direct_action("volume up"),
+            Some(DirectAction::VolumeUp(5))
+        );
+        assert_eq!(
+            detect_direct_action("volume up 20"),
+            Some(DirectAction::VolumeUp(10))
+        );
+        assert_eq!(
+            detect_direct_action("sound up twenty"),
+            Some(DirectAction::VolumeUp(10))
+        );
+        assert_eq!(
+            detect_direct_action("sound up tendy"),
+            Some(DirectAction::VolumeUp(10))
+        );
+        assert_eq!(
+            detect_direct_action("sound down 20"),
+            Some(DirectAction::VolumeDown(10))
+        );
+        assert_eq!(
+            detect_direct_action("louder twenty"),
+            Some(DirectAction::VolumeUp(10))
+        );
+        assert_eq!(
+            detect_direct_action("volume down ten"),
+            Some(DirectAction::VolumeDown(5))
+        );
+        assert_eq!(
+            detect_direct_action("turn volume down by 30%"),
+            Some(DirectAction::VolumeDown(15))
+        );
+        assert_eq!(
+            detect_direct_action("mute"),
+            Some(DirectAction::VolumeMute)
+        );
+        assert_eq!(
+            detect_direct_action("unmute"),
+            Some(DirectAction::VolumeMute)
+        );
+        assert_eq!(
+            detect_direct_action("pause"),
+            Some(DirectAction::MediaPlayPause)
+        );
+        assert_eq!(
+            detect_direct_action("resume"),
+            Some(DirectAction::MediaPlayPause)
+        );
+        assert_eq!(detect_direct_action("play spotify"), None);
+        assert_eq!(detect_direct_action("open volume mixer"), None);
     }
 
     #[test]
