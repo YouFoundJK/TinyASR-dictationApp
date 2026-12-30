@@ -295,11 +295,9 @@ fn apply_voice_commands(input: &str) -> String {
                 i += len;
                 continue;
             }
-            // Deliberately excludes the common everyday word "task".
-            if let Some(len) = match_phrase(rest, "todo")
-                .or_else(|| match_phrase(rest, "to do"))
-                .or_else(|| match_phrase(rest, "to-do"))
-                .or_else(|| match_phrase(rest, "checkbox"))
+            // Deliberately excludes everyday words like "task" and "to do" / "todo".
+            if let Some(len) = match_phrase(rest, "checkbox")
+                .or_else(|| match_phrase(rest, "checklist"))
             {
                 trim_trailing_separator_for_break(&mut out);
                 if !out.is_empty() && !out.ends_with('\n') {
@@ -485,7 +483,7 @@ mod tests {
 
     #[test]
     fn formats_chained_bullets_and_paragraphs() {
-        let raw = "Meeting notes. New paragraph. Bullet point fix login. Bullet point update docs. New paragraph. Todo ship release.";
+        let raw = "Meeting notes. New paragraph. Bullet point fix login. Bullet point update docs. New paragraph. Checkbox ship release.";
         let expected = "Meeting notes.\n\n- Fix login.\n- Update docs.\n\n- [ ] Ship release.";
         assert_eq!(format_text(raw), expected);
     }
@@ -519,10 +517,15 @@ mod tests {
     }
 
     #[test]
-    fn supports_todo_and_checkbox_variants() {
+    fn supports_checkbox_and_checklist_and_ignores_todo() {
         assert_eq!(format_text("checkbox review PR"), "- [ ] Review PR");
-        assert_eq!(format_text("to-do write tests"), "- [ ] Write tests");
-        assert_eq!(format_text("to do deploy app"), "- [ ] Deploy app");
+        assert_eq!(format_text("checklist write tests"), "- [ ] Write tests");
+        assert_eq!(
+            format_text("I have things to do that are urgent"),
+            "I have things to do that are urgent"
+        );
+        assert_eq!(format_text("todo list"), "Todo list");
+        assert_eq!(format_text("to-do write tests"), "To-do write tests");
     }
 
     #[test]

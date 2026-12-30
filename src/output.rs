@@ -18,6 +18,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use crate::config::OutputMode;
 
 const CF_UNICODETEXT: u32 = 13;
+const VK_A: u16 = 0x41;
 const VK_V: u16 = 0x56;
 
 #[allow(dead_code)]
@@ -169,12 +170,23 @@ fn make_key_input(vk: u16, scan: u16, flags: u32) -> INPUT {
 }
 
 fn send_ctrl_v() -> Result<(), String> {
-    let inputs = [
-        make_key_input(VK_CONTROL, 0, 0),
-        make_key_input(VK_V, 0, 0),
-        make_key_input(VK_V, 0, KEYEVENTF_KEYUP),
-        make_key_input(VK_CONTROL, 0, KEYEVENTF_KEYUP),
-    ];
+    send_hotkey(&[VK_CONTROL], VK_V)
+}
+
+pub fn send_ctrl_a() -> Result<(), String> {
+    send_hotkey(&[VK_CONTROL], VK_A)
+}
+
+pub fn send_hotkey(modifiers: &[u16], key_vk: u16) -> Result<(), String> {
+    let mut inputs = Vec::with_capacity((modifiers.len() + 1) * 2);
+    for &m in modifiers {
+        inputs.push(make_key_input(m, 0, 0));
+    }
+    inputs.push(make_key_input(key_vk, 0, 0));
+    inputs.push(make_key_input(key_vk, 0, KEYEVENTF_KEYUP));
+    for &m in modifiers.iter().rev() {
+        inputs.push(make_key_input(m, 0, KEYEVENTF_KEYUP));
+    }
     let sent = unsafe {
         SendInput(
             inputs.len() as u32,
@@ -183,7 +195,7 @@ fn send_ctrl_v() -> Result<(), String> {
         )
     };
     if sent != inputs.len() as u32 {
-        return Err("SendInput failed for Ctrl+V".to_string());
+        return Err("SendInput failed for hotkey".to_string());
     }
     Ok(())
 }

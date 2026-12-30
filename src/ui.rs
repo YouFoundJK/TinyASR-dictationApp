@@ -67,6 +67,8 @@ const IDM_VOICE_COMMANDS: usize = 1041;
 const IDM_HANDS_FREE: usize = 1042;
 const IDM_AUTO_PAUSE: usize = 1043;
 const IDM_DEBUG_LOG: usize = 1044;
+const IDM_FLOW_LAUNCHER: usize = 1045;
+const IDM_EDIT_COMMANDS: usize = 1046;
 const IDM_LANG_BASE: usize = 1100;
 
 // Settings dialog control IDs
@@ -79,6 +81,7 @@ const IDC_OUT_COMBO: isize = 2006;
 const IDC_SMART_FORMAT: isize = 2009;
 const IDC_AUTO_PAUSE: isize = 2010;
 const IDC_DEBUG_LOG: isize = 2011;
+const IDC_FLOW_LAUNCHER: isize = 2012;
 const IDC_BTN_SAVE: isize = 2007;
 const IDC_BTN_CANCEL: isize = 2008;
 
@@ -737,6 +740,9 @@ fn arm_hands_free(st: &mut AppState) {
         output_mode: st.config.output_mode,
         smart_format: st.config.smart_format,
         auto_pause_media: st.config.auto_pause_media,
+        flow_launcher_enabled: st.config.flow_launcher_enabled,
+        flow_launcher_hotkey: st.config.flow_launcher_hotkey.clone(),
+        flow_launcher_wake_words: st.config.flow_launcher_wake_words.clone(),
     };
     let _ = st.worker_tx.send(EngineCmd::ResetSpacing);
     match HandsFreeHandle::start(
@@ -789,6 +795,9 @@ fn sync_hf_runtime_cfg(st: &AppState) {
             c.output_mode = st.config.output_mode;
             c.smart_format = st.config.smart_format;
             c.auto_pause_media = st.config.auto_pause_media;
+            c.flow_launcher_enabled = st.config.flow_launcher_enabled;
+            c.flow_launcher_hotkey = st.config.flow_launcher_hotkey.clone();
+            c.flow_launcher_wake_words = st.config.flow_launcher_wake_words.clone();
         });
     }
 }
@@ -841,6 +850,9 @@ fn stop_recording_and_transcribe(st: &mut AppState) {
         lid_langs: st.config.lid_langs.clone(),
         output_mode: st.config.output_mode,
         smart_format: st.config.smart_format,
+        flow_launcher_enabled: st.config.flow_launcher_enabled,
+        flow_launcher_hotkey: st.config.flow_launcher_hotkey.clone(),
+        flow_launcher_wake_words: st.config.flow_launcher_wake_words.clone(),
         source: TranscribeSource::Manual,
     });
 }
@@ -888,6 +900,8 @@ fn show_tray_menu(st: &AppState) {
 
         append(menu, check(st.config.smart_format), IDM_SMART_FORMAT, "Smart Formatting (Lists & Cleanup)");
         append(menu, check(st.config.auto_pause_media), IDM_AUTO_PAUSE, "Auto-Pause Media (Hands-Free)");
+        append(menu, check(st.config.flow_launcher_enabled), IDM_FLOW_LAUNCHER, "Flow Launcher Mode (Hey Jarvis)");
+        append(menu, MF_STRING, IDM_EDIT_COMMANDS, "Edit Config & Commands...");
         append(menu, check(st.config.debug_log), IDM_DEBUG_LOG, "Debug Logging (tinyasr-debug.log)");
         append(menu, MF_STRING, IDM_VOICE_COMMANDS, "Voice Commands...");
 
@@ -928,7 +942,7 @@ fn open_help_window(st: &mut AppState) {
                   • \"item one\" / \"one,\" (most reliable at start)  →  1. \r\n\
                   • \"number one\" .. \"number twenty\", \"no. 1\", \"#1\"  →  1. \r\n\
                   • \"next item\" / \"next point\" / \"next number\"  →  auto-increments\r\n\
-                  • \"todo\" / \"to do\" / \"to-do\" / \"checkbox\"  →  - [ ] \r\n\
+                  • \"checkbox\" / \"checklist\"  →  - [ ] \r\n\
                   • \"new line\" / \"next line\" / \"line break\"  →  line break (no submit)\r\n\
                   • \"new paragraph\" / \"paragraph break\"  →  blank line\r\n\r\n\
                 Punctuation & Wrappers:\r\n\
@@ -945,7 +959,17 @@ fn open_help_window(st: &mut AppState) {
                   • Hold/tap hotkey + \"wake up listener\"  →  arm Hands-Free\r\n\
                   • \"stop listening\" / \"go to sleep\"  →  disarm (0% CPU)\r\n\
                   • \"show voice commands\" / \"voice commands help\"  →  open this window\r\n\r\n\
-                Note: Common words like \"task\" are intentionally never auto-triggered.";
+                Flow Launcher (Jarvis Mode):\r\n\
+                  • \"Hey Jarvis, <cmd>\" or \"Hey Launcher, <cmd>\"  →  Flow Launcher (Alt+S)\r\n\
+                  • Always confirm with Enter or cancel with Esc on keyboard\r\n\
+                  • Auto-discovers Flow Launcher plugin keywords, Quick Access Links,\r\n\
+                    ~/.ssh/config hosts, and Windows Known Folders (fuzzy phonetic match)\r\n\
+                  • SSH: \"ssh <host>\" → > ssh <matched host>\r\n\
+                  • Reminders: \"set reminder in 3 minutes\", \"remind me ...\", \"set an alarm ...\"\r\n\
+                  • Active Explorer folder: \"open vscode here\", \"rscode here\", \"terminal here\"\r\n\
+                  • Folders: \"open folder <name>\" / \"open downloads\"\r\n\
+                  • Single config file: Edit Config & Commands... (tinyasr-dictate.cfg [commands])\r\n\r\n\
+                Note: Common words like \"task\" and \"to do\" are intentionally never auto-triggered.";
 
     unsafe {
         let dark = is_windows_dark_mode();
@@ -1115,7 +1139,7 @@ fn open_settings_dialog(st: &mut AppState) {
     let class = wide("TinyAsrDictateSettings");
     let title = wide("TinyASR Dictate — Settings");
     let w = 360;
-    let h = 336;
+    let h = 362;
     let (x, y) = unsafe {
         let sx = GetSystemMetrics(SM_CXSCREEN);
         let sy = GetSystemMetrics(SM_CYSCREEN);
@@ -1385,13 +1409,37 @@ fn open_settings_dialog(st: &mut AppState) {
             );
         }
 
+        let cb_flow_launcher = CreateWindowExW(
+            0,
+            wide("BUTTON").as_ptr(),
+            wide("Flow Launcher commands (\"Hey Jarvis, ...\")").as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+            16,
+            252,
+            320,
+            22,
+            hwnd,
+            IDC_FLOW_LAUNCHER as HMENU,
+            st.hinstance,
+            ptr::null(),
+        );
+        apply_font(cb_flow_launcher);
+        if st.config.flow_launcher_enabled {
+            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+                cb_flow_launcher,
+                BM_SETCHECK,
+                BST_CHECKED as WPARAM,
+                0,
+            );
+        }
+
         let btn_save = CreateWindowExW(
             0,
             wide("BUTTON").as_ptr(),
             wide("Save").as_ptr(),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
             162,
-            262,
+            288,
             84,
             28,
             hwnd,
@@ -1407,7 +1455,7 @@ fn open_settings_dialog(st: &mut AppState) {
             wide("Cancel").as_ptr(),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
             254,
-            262,
+            288,
             84,
             28,
             hwnd,
@@ -1585,6 +1633,32 @@ unsafe extern "system" fn main_wnd_proc(
                         st.config.debug_log = !st.config.debug_log;
                         st.debug_logger.set_enabled(st.config.debug_log);
                         changed = true;
+                    }
+                    IDM_FLOW_LAUNCHER => {
+                        st.config.flow_launcher_enabled = !st.config.flow_launcher_enabled;
+                        changed = true;
+                    }
+                    IDM_EDIT_COMMANDS => {
+                        match st.config.ensure_config_file() {
+                            Ok(path) => {
+                                let op = wide("open");
+                                let file = wide(&path.to_string_lossy());
+                                unsafe {
+                                    windows_sys::Win32::UI::Shell::ShellExecuteW(
+                                        st.main_hwnd,
+                                        op.as_ptr(),
+                                        file.as_ptr(),
+                                        ptr::null(),
+                                        ptr::null(),
+                                        SW_SHOW,
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                st.last_info = err;
+                                update_tray_icon(st);
+                            }
+                        }
                     }
                     IDM_TALK_HOLD => {
                         st.config.talk_mode = TalkMode::Hold;
@@ -2081,6 +2155,18 @@ unsafe extern "system" fn settings_wnd_proc(
                                 0,
                             ) == BST_CHECKED as isize
                         };
+                        let flow_launcher_checked = unsafe {
+                            let cb = windows_sys::Win32::UI::WindowsAndMessaging::GetDlgItem(
+                                hwnd,
+                                IDC_FLOW_LAUNCHER as i32,
+                            );
+                            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+                                cb,
+                                BM_GETCHECK,
+                                0,
+                                0,
+                            ) == BST_CHECKED as isize
+                        };
 
                         let prev_lang = st.config.lang_mode.clone();
                         st.config.hotkey_vk = st.pending_vk;
@@ -2092,6 +2178,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         st.config.smart_format = smart_checked;
                         st.config.auto_pause_media = auto_pause_checked;
                         st.config.debug_log = debug_log_checked;
+                        st.config.flow_launcher_enabled = flow_launcher_checked;
                         st.debug_logger.set_enabled(debug_log_checked);
                         sync_hf_runtime_cfg(st);
                         st.capturing_key = false;

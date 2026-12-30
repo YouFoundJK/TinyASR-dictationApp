@@ -60,14 +60,14 @@ When **Smart Formatting** is enabled (default: on — toggle from the tray menu 
 | **Bullets** | `bullet point`, `new bullet` | `\n- ` |
 | **Numbered lists** | `item one` / `one,` *(most reliable at start)*, `number one`..`twenty`, `next item`, `no. 1`, `#1` | `\n1. `, `\n2. `, `\n3. ` |
 | **Auto-increment** | `next item`, `next point`, `next number` | `\n<next>. ` |
-| **Checklists** | `todo`, `to do`, `to-do`, `checkbox` | `\n- [ ] ` |
+| **Checklists** | `checkbox`, `checklist` | `\n- [ ] ` |
 | **Line breaks** | `new line`, `next line`, `line break` / `new paragraph`, `paragraph break` | `\n` / `\n\n` |
 | **Punctuation** | `question mark`, `exclamation mark`, `colon`, `semicolon`, `ellipsis` / `dot dot dot` | `?`, `!`, `:`, `;`, `...` |
 | **Quotes & parens** | `open quote` / `close quote`, `open paren` / `close paren` | `"..."`, `(...)` |
 | **Correction** | `scratch that` | Removes the previous phrase back to the last sentence/line break |
 | **Cleanup** | Automatic | Strips standalone fillers (`um`, `uh`, `erm`, `hmm`), collapses stutters (`the the` → `the`), auto-capitalizes after breaks/markers |
 
-> Common everyday words like **`task`** are intentionally excluded to avoid false triggers.
+> Common everyday words like **`task`** and **`to do`** are intentionally excluded to avoid false triggers.
 
 ## Hands-Free Mode & Debug Logging
 
@@ -80,6 +80,34 @@ Hands-Free Mode runs **independently** of your regular Hold/Toggle hotkey — wh
   - A passive **WASAPI loopback gate** automatically suppresses VAD while audio is coming out of your speakers.
 - **Manual override:** Pressing your regular Hold/Toggle hotkey while Hands-Free is armed cleanly reuses the already-open microphone stream (with a 320 ms pre-roll buffer so the first syllable isn't clipped).
 - **Opt-in Debug Logging (`debug_log=false` by default):** Toggle **Debug Logging (`tinyasr-debug.log`)** in the tray menu or **Settings...** to record numeric metrics only (`mic_rms`, `spk_rms`, `vad_prob`, durations, inference time, character count) — **never** raw audio or transcript text. Auto-rotates at 5 MiB.
+
+## Flow Launcher (Jarvis Mode)
+
+Route spoken commands straight into [Flow Launcher](https://www.flowlauncher.com/) with **0 extra RAM**, **zero hardcoded personal paths**, and full safety:
+
+- **Exact wake phrase:** Start any utterance (manual hotkey or Hands-Free) with **`Hey Jarvis, ...`** or **`Hey Launcher, ...`** (customizable via `flow_launcher_wake_words`). Speech without your exact wake phrase is always dictated normally.
+- **How it works:** Opens Flow Launcher with your configured hotkey (default `Alt+S`), verifies Flow Launcher actually took focus before pasting, clears any prior query, and pastes the resolved command **without pressing Enter** — you always confirm with `Enter` or cancel with `Esc`.
+- **Automatic context discovery (hot-reloaded by file mtime):**
+  - **Flow Launcher plugin keywords** from `%APPDATA%\FlowLauncher\Settings\Settings.json` (Shell, Remind Me, Process Killer, Windows Settings).
+  - **Explorer Quick Access Links** from Flow Launcher's Explorer plugin settings.
+  - **SSH host aliases** from `%USERPROFILE%\.ssh\config`.
+  - **Windows Known Folders** (`downloads`, `desktop`, `documents`, `pictures`, `music`, `videos`).
+- **Natural-language & fuzzy routing:**
+  - **SSH:** `"Hey Jarvis, ssh <host>"` → phonetic/fuzzy-matches `~/.ssh/config` → `> ssh <host>`.
+  - **Remind Me / Alarms / Timers (full-sentence intent + slot extraction):** `"set reminder in three minutes"`, `"please add a reminder after 5 minutes to check the build"`, `"remind me to call mom at 7 pm"`, `"set an alarm for 6:30 am"`, `"set a timer for 1 hour and 30 minutes"`, `"show my reminders"` → `remind add ...` / `remind list`. *(Strictly triggered by `remind`/`reminder`/`alarm`/`timer` — never by ambiguous phrases like `"wake me up"`.)*
+  - **Active Explorer folder (`{cwd}`):** `"Hey Jarvis, open vscode here"`, `"rscode here"`, `"terminal here"` automatically grab the active Windows 10/11 File Explorer tab's path before opening Flow Launcher. You can also use `{cwd}` in custom `[commands]` templates.
+  - **Folders & Apps:** `"open folder <name>"` fuzzy-matches Quick Access Links & Known Folders; generic `"open <app>"` only matches exact Known Folders / Quick Access names so apps like `"open camera"` or `"open spotify"` are never hijacked.
+- **Single config file (`tinyasr-dictate.cfg`):** Right-click the tray icon and choose **Edit Config & Commands...** to customize `flow_launcher_enabled`, `flow_launcher_hotkey`, `flow_launcher_wake_words`, and optional overrides under `[commands]`:
+
+```ini
+flow_launcher_enabled=true
+flow_launcher_hotkey=Alt+S
+flow_launcher_wake_words=hey jarvis,hey launcher
+
+[commands]
+ssh prod = > ssh root@prod.example.com
+open notes = obsidian
+```
 
 ## Benchmarks & Resource Footprint
 

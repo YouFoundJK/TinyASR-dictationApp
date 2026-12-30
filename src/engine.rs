@@ -160,6 +160,9 @@ pub enum EngineCmd {
         lid_langs: Vec<String>,
         output_mode: OutputMode,
         smart_format: bool,
+        flow_launcher_enabled: bool,
+        flow_launcher_hotkey: String,
+        flow_launcher_wake_words: Vec<String>,
         source: TranscribeSource,
     },
     CheckEou {
@@ -384,6 +387,7 @@ pub fn spawn_worker(
             };
 
             let mut hf_needs_leading_space = false;
+            let mut command_table = crate::launcher::CommandTable::new();
 
             while let Ok(cmd) = rx.recv() {
                 match cmd {
@@ -416,6 +420,9 @@ pub fn spawn_worker(
                         lid_langs,
                         output_mode,
                         smart_format,
+                        flow_launcher_enabled,
+                        flow_launcher_hotkey,
+                        flow_launcher_wake_words,
                         source,
                     } => {
                         let _guard = PendingJobGuard {
@@ -470,6 +477,64 @@ pub fn spawn_worker(
                                                 notify_hwnd.load(Ordering::Acquire),
                                                 STATUS_SHOW_VOICE_COMMANDS,
                                                 String::new(),
+                                            );
+                                        }
+                                    }
+                                    continue;
+                                }
+
+                                if flow_launcher_enabled
+                                    && let Some(spoken_cmd) =
+                                        crate::launcher::extract_launcher_query(
+                                            &raw_text,
+                                            &flow_launcher_wake_words,
+                                        )
+                                {
+                                    hf_needs_leading_space = false;
+                                    match command_table.resolve(&spoken_cmd) {
+                                        Ok(resolved) => {
+                                            let hk = crate::launcher::LauncherHotkey::parse(
+                                                &flow_launcher_hotkey,
+                                            )
+                                            .unwrap_or_default();
+                                            let res = crate::launcher::send_to_flow_launcher(
+                                                &resolved.query,
+                                                &hk,
+                                            );
+                                            let ok = res.is_ok();
+                                            debug_logger.log(
+                                                "LAUNCHER",
+                                                &format!(
+                                                    "source={} infer_ms={infer_ms} rule_matched={} ok={ok}",
+                                                    source.as_str(),
+                                                    resolved.rule_matched
+                                                ),
+                                            );
+                                            match res {
+                                                Ok(()) => post_status(
+                                                    notify_hwnd.load(Ordering::Acquire),
+                                                    STATUS_DONE,
+                                                    format!("[FLOW] {}", resolved.query),
+                                                ),
+                                                Err(err) => post_status(
+                                                    notify_hwnd.load(Ordering::Acquire),
+                                                    STATUS_ERROR,
+                                                    err,
+                                                ),
+                                            }
+                                        }
+                                        Err(err) => {
+                                            debug_logger.log(
+                                                "LAUNCHER",
+                                                &format!(
+                                                    "source={} infer_ms={infer_ms} rule_matched=false ok=false",
+                                                    source.as_str()
+                                                ),
+                                            );
+                                            post_status(
+                                                notify_hwnd.load(Ordering::Acquire),
+                                                STATUS_ERROR,
+                                                err,
                                             );
                                         }
                                     }

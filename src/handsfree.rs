@@ -48,7 +48,8 @@ pub const MAX_UTTERANCE_CHUNKS: usize = 781; // ~25.0 s
 const MAX_MANUAL_SAMPLES: usize = TARGET_SAMPLE_RATE as usize * 300; // 5 min safety cap
 const MAX_PENDING_HF_JOBS: usize = 2;
 const LOOPBACK_STALE_MS: u64 = 250;
-const MEDIA_RESUME_GRACE: Duration = Duration::from_secs(2);
+const MEDIA_RESUME_GRACE_FAST: Duration = Duration::from_millis(300);
+const MEDIA_RESUME_GRACE_PATIENT: Duration = Duration::from_millis(700);
 const MEDIA_PAUSE_VERIFY_MS: u64 = 600;
 const MONITOR_INTERVAL: Duration = Duration::from_secs(2);
 const SUPPRESS_LOG_COOLDOWN: Duration = Duration::from_millis(1500);
@@ -61,6 +62,9 @@ pub struct HandsFreeRuntimeCfg {
     pub output_mode: OutputMode,
     pub smart_format: bool,
     pub auto_pause_media: bool,
+    pub flow_launcher_enabled: bool,
+    pub flow_launcher_hotkey: String,
+    pub flow_launcher_wake_words: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,6 +107,7 @@ pub enum SegmentEvent {
         reason: EndReason,
         active_chunks: usize,
         vad_peak: f32,
+        reprobed: bool,
     },
     DroppedTooShort {
         active_chunks: usize,
@@ -271,6 +276,7 @@ impl VadSegmenter {
     fn finish_now(&mut self, reason: EndReason) -> SegmentEvent {
         let active_chunks = self.active_speech_chunks;
         let vad_peak = self.vad_peak;
+        let reprobed = self.eou_unfinished;
         if active_chunks < MIN_SPEECH_CHUNKS {
             self.reset();
             return SegmentEvent::DroppedTooShort {
@@ -289,6 +295,7 @@ impl VadSegmenter {
             reason,
             active_chunks,
             vad_peak,
+            reprobed,
         }
     }
 
@@ -446,6 +453,7 @@ impl VadSegmenter {
                 reason: EndReason::MaxDuration,
                 active_chunks,
                 vad_peak,
+                reprobed: false,
             };
         }
 
@@ -490,6 +498,8 @@ struct LoopbackMonitor {
     packed: Arc<AtomicU64>,
     peak_rms_bits: Arc<AtomicU32>,
     epoch: Instant,
+    device_name: String,
+    errored: Arc<AtomicBool>,
 }
 
 impl LoopbackMonitor {
@@ -519,6 +529,7 @@ impl LoopbackMonitor {
         let device = host
             .default_output_device()
             .ok_or_else(|| "No default output device found".to_string())?;
+        let device_name = device.name().unwrap_or_default();
         let supported = device
             .default_output_config()
             .map_err(|e| format!("Failed to query output config: {e}"))?;
@@ -532,8 +543,11 @@ impl LoopbackMonitor {
         let peak_rms_bits = Arc::new(AtomicU32::new(0));
         let peak_cb = Arc::clone(&peak_rms_bits);
         let err_logged = Arc::new(AtomicBool::new(false));
+        let errored = Arc::new(AtomicBool::new(false));
+        let errored_cb = Arc::clone(&errored);
 
         let err_fn = move |err| {
+            errored_cb.store(true, Ordering::Release);
             if !err_logged.swap(true, Ordering::AcqRel) {
                 debug_logger.log("LOOPBACK_ERROR", &format!("err={err:?}"));
             }
@@ -586,7 +600,17 @@ impl LoopbackMonitor {
             packed,
             peak_rms_bits,
             epoch,
+            device_name,
+            errored,
         })
+    }
+
+    fn has_errored(&self) -> bool {
+        self.errored.load(Ordering::Acquire)
+    }
+
+    fn device_name(&self) -> &str {
+        &self.device_name
     }
 
     fn current_rms(&self) -> f32 {
@@ -944,13 +968,15 @@ impl HandsFreeHandle {
                 }
 
                 let epoch = Instant::now();
-                let loopback = match LoopbackMonitor::start(epoch, Arc::clone(&debug_logger)) {
+                let mut loopback = match LoopbackMonitor::start(epoch, Arc::clone(&debug_logger)) {
                     Ok(m) => Some(m),
                     Err(err) => {
                         debug_logger.log("LOOPBACK_UNAVAILABLE", &format!("reason={err:?}"));
                         None
                     }
                 };
+                let mut last_loopback_retry = Instant::now() - Duration::from_secs(5);
+                let mut loopback_retry_logged = false;
 
                 debug_logger.log(
                     "HANDS_FREE_ARMED",
@@ -1015,6 +1041,9 @@ impl HandsFreeHandle {
                         lid_langs: cfg.lid_langs,
                         output_mode: cfg.output_mode,
                         smart_format: cfg.smart_format,
+                        flow_launcher_enabled: cfg.flow_launcher_enabled,
+                        flow_launcher_hotkey: cfg.flow_launcher_hotkey,
+                        flow_launcher_wake_words: cfg.flow_launcher_wake_words,
                         source: TranscribeSource::HandsFree,
                     });
                     if sent.is_err() {
@@ -1034,6 +1063,30 @@ impl HandsFreeHandle {
                 };
 
                 while !stop_t.load(Ordering::Acquire) {
+                    // Fast auto-reconnect if WASAPI loopback hit DeviceNotAvailable / stream error.
+                    if loopback.as_ref().is_some_and(|m| m.has_errored())
+                        && last_loopback_retry.elapsed() >= Duration::from_secs(1)
+                    {
+                        last_loopback_retry = Instant::now();
+                        loopback = None;
+                        match LoopbackMonitor::start(epoch, Arc::clone(&debug_logger)) {
+                            Ok(m) => {
+                                loopback_retry_logged = false;
+                                debug_logger.log("LOOPBACK_RECONNECTED", "reason=errored");
+                                loopback = Some(m);
+                            }
+                            Err(err) => {
+                                if !loopback_retry_logged {
+                                    loopback_retry_logged = true;
+                                    debug_logger.log(
+                                        "LOOPBACK_RECONNECT_FAILED",
+                                        &format!("reason={err:?}"),
+                                    );
+                                }
+                            }
+                        }
+                    }
+
                     // Non-blocking verification that a speech-triggered pause actually silenced speakers.
                     if paused_by_us
                         && let Some(t) = pause_sent_at
@@ -1087,9 +1140,15 @@ impl HandsFreeHandle {
                                         reason,
                                         active_chunks,
                                         vad_peak,
+                                        reprobed,
                                     } => {
                                         if paused_by_us {
-                                            resume_at = Some(Instant::now() + MEDIA_RESUME_GRACE);
+                                            let grace = if reason == EndReason::EouFinished && !reprobed {
+                                                MEDIA_RESUME_GRACE_FAST
+                                            } else {
+                                                MEDIA_RESUME_GRACE_PATIENT
+                                            };
+                                            resume_at = Some(Instant::now() + grace);
                                         }
                                         dispatch_finished(audio, reason, active_chunks, vad_peak);
                                     }
@@ -1098,7 +1157,7 @@ impl HandsFreeHandle {
                                         vad_peak,
                                     } => {
                                         if paused_by_us {
-                                            resume_at = Some(Instant::now() + MEDIA_RESUME_GRACE);
+                                            resume_at = Some(Instant::now() + MEDIA_RESUME_GRACE_FAST);
                                         }
                                         debug_logger.log(
                                             "SPEECH_DROPPED",
@@ -1285,7 +1344,7 @@ impl HandsFreeHandle {
                             } => {
                                 pending_eou = None;
                                 if paused_by_us {
-                                    resume_at = Some(Instant::now() + MEDIA_RESUME_GRACE);
+                                    resume_at = Some(Instant::now() + MEDIA_RESUME_GRACE_FAST);
                                 }
                                 debug_logger.log(
                                     "SPEECH_DROPPED",
@@ -1305,10 +1364,16 @@ impl HandsFreeHandle {
                                 reason,
                                 active_chunks,
                                 vad_peak,
+                                reprobed,
                             } => {
                                 pending_eou = None;
                                 if paused_by_us {
-                                    resume_at = Some(Instant::now() + MEDIA_RESUME_GRACE);
+                                    let grace = if reason == EndReason::EouFinished && !reprobed {
+                                        MEDIA_RESUME_GRACE_FAST
+                                    } else {
+                                        MEDIA_RESUME_GRACE_PATIENT
+                                    };
+                                    resume_at = Some(Instant::now() + grace);
                                 }
                                 dispatch_finished(audio, reason, active_chunks, vad_peak);
                             }
@@ -1320,6 +1385,48 @@ impl HandsFreeHandle {
                     }
 
                     if last_monitor.elapsed() >= MONITOR_INTERVAL {
+                        // Also check if the default Windows output device changed or loopback was missing.
+                        let default_out_changed = loopback.as_ref().is_some_and(|m| {
+                            cpal::default_host()
+                                .default_output_device()
+                                .and_then(|d| d.name().ok())
+                                .is_some_and(|name| name != m.device_name())
+                        });
+                        let reason = if loopback.is_none() {
+                            Some("missing")
+                        } else if loopback.as_ref().is_some_and(|m| m.has_errored()) {
+                            Some("errored")
+                        } else if default_out_changed {
+                            Some("device_changed")
+                        } else {
+                            None
+                        };
+                        if let Some(reason) = reason
+                            && last_loopback_retry.elapsed() >= Duration::from_secs(1)
+                        {
+                            last_loopback_retry = Instant::now();
+                            loopback = None;
+                            match LoopbackMonitor::start(epoch, Arc::clone(&debug_logger)) {
+                                Ok(m) => {
+                                    loopback_retry_logged = false;
+                                    debug_logger.log(
+                                        "LOOPBACK_RECONNECTED",
+                                        &format!("reason={reason}"),
+                                    );
+                                    loopback = Some(m);
+                                }
+                                Err(err) => {
+                                    if !loopback_retry_logged {
+                                        loopback_retry_logged = true;
+                                        debug_logger.log(
+                                            "LOOPBACK_RECONNECT_FAILED",
+                                            &format!("reason={err:?}"),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
                         debug_logger.log(
                             "MONITOR",
                             &format!(

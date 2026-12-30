@@ -8,6 +8,7 @@ mod engine;
 mod format;
 mod handsfree;
 mod hotkey;
+mod launcher;
 mod output;
 mod ui;
 

@@ -102,6 +102,10 @@ pub struct Config {
     pub smart_format: bool,
     pub auto_pause_media: bool,
     pub debug_log: bool,
+    pub flow_launcher_enabled: bool,
+    pub flow_launcher_hotkey: String,
+    pub flow_launcher_wake_words: Vec<String>,
+    pub raw_commands_section: String,
     pub threads: usize,
 }
 
@@ -119,6 +123,10 @@ impl Default for Config {
             smart_format: true,
             auto_pause_media: true,
             debug_log: false,
+            flow_launcher_enabled: true,
+            flow_launcher_hotkey: crate::launcher::DEFAULT_FLOW_HOTKEY.to_string(),
+            flow_launcher_wake_words: crate::launcher::default_wake_words(),
+            raw_commands_section: String::new(),
             threads,
         }
     }
@@ -139,9 +147,23 @@ impl Config {
         let Ok(contents) = fs::read_to_string(path) else {
             return Self::default();
         };
+        Self::parse_str(&contents)
+    }
+
+    pub fn parse_str(contents: &str) -> Self {
         let mut cfg = Self::default();
-        for line in contents.lines() {
-            let line = line.trim();
+        let mut in_commands = false;
+        let mut commands_lines = Vec::new();
+        for raw_line in contents.lines() {
+            let line = raw_line.trim();
+            if line.eq_ignore_ascii_case("[commands]") {
+                in_commands = true;
+                continue;
+            }
+            if in_commands {
+                commands_lines.push(raw_line);
+                continue;
+            }
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
@@ -186,6 +208,26 @@ impl Config {
                             cfg.debug_log = b;
                         }
                     }
+                    "flow_launcher_enabled" => {
+                        if let Some(b) = parse_bool(v) {
+                            cfg.flow_launcher_enabled = b;
+                        }
+                    }
+                    "flow_launcher_hotkey" => {
+                        if !v.is_empty() {
+                            cfg.flow_launcher_hotkey = v.to_string();
+                        }
+                    }
+                    "flow_launcher_wake_words" => {
+                        let words: Vec<String> = v
+                            .split(',')
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if !words.is_empty() {
+                            cfg.flow_launcher_wake_words = words;
+                        }
+                    }
                     "threads" => {
                         if let Ok(t) = v.parse::<usize>() {
                             cfg.threads = t.clamp(1, 8);
@@ -195,17 +237,62 @@ impl Config {
                 }
             }
         }
+        if in_commands {
+            cfg.raw_commands_section = commands_lines.join("\n").trim_end().to_string();
+        }
         cfg
     }
 
-    pub fn save(&self) -> Result<(), String> {
+    pub fn read_commands_section(contents: &str) -> String {
+        let mut in_commands = false;
+        let mut lines = Vec::new();
+        for raw_line in contents.lines() {
+            if raw_line.trim().eq_ignore_ascii_case("[commands]") {
+                in_commands = true;
+                continue;
+            }
+            if in_commands {
+                lines.push(raw_line);
+            }
+        }
+        lines.join("\n")
+    }
+
+    pub fn ensure_config_file(&self) -> Result<PathBuf, String> {
         let path = Self::config_path();
+        if !path.exists() {
+            self.save()?;
+        }
+        Ok(path)
+    }
+
+    pub fn serialize(&self, existing_commands_section: Option<&str>) -> String {
         let lid_line = if self.lid_langs.is_empty() {
             "# lid_langs=en,hi,ml\n".to_string()
         } else {
             format!("lid_langs={}\n", self.lid_langs.join(","))
         };
-        let text = format!(
+        let commands_body = existing_commands_section
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                (!self.raw_commands_section.trim().is_empty())
+                    .then_some(self.raw_commands_section.as_str())
+            })
+            .unwrap_or(
+                "# Custom Flow Launcher command overrides (spoken phrase = Flow Launcher query)\n\
+                 # Changes in this section hot-reload immediately on save — no restart needed.\n\
+                 # Exact alias examples:\n\
+                 # ssh prod = > ssh root@prod.example.com\n\
+                 # open notes = obsidian\n\
+                 # Parameterized {arg} examples:\n\
+                 # google {q} = g {q}\n\
+                 # youtube {q} = yt {q}\n\
+                 # Active File Explorer {cwd} examples:\n\
+                 # vscode here = > code \"{cwd}\"\n\
+                 # terminal here = > wt -d \"{cwd}\"\n\
+                 # git status here = > wt -d \"{cwd}\" cmd /k git status",
+            );
+        format!(
             "# TinyASR Dictate configuration\n\
              hotkey_vk=0x{:02X}\n\
              talk_mode={}\n\
@@ -215,7 +302,13 @@ impl Config {
              smart_format={}\n\
              auto_pause_media={}\n\
              debug_log={}\n\
-             threads={}\n",
+             flow_launcher_enabled={}\n\
+             flow_launcher_hotkey={}\n\
+             flow_launcher_wake_words={}\n\
+             threads={}\n\
+             \n\
+             [commands]\n\
+             {commands_body}\n",
             self.hotkey_vk,
             self.talk_mode.as_str(),
             self.lang_mode,
@@ -223,8 +316,19 @@ impl Config {
             self.smart_format,
             self.auto_pause_media,
             self.debug_log,
+            self.flow_launcher_enabled,
+            self.flow_launcher_hotkey,
+            self.flow_launcher_wake_words.join(","),
             self.threads,
-        );
+        )
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let path = Self::config_path();
+        let disk_commands = fs::read_to_string(&path)
+            .ok()
+            .map(|c| Self::read_commands_section(&c));
+        let text = self.serialize(disk_commands.as_deref());
         let tmp_path = path.with_extension("cfg.tmp");
         fs::write(&tmp_path, text)
             .map_err(|e| format!("Failed to write {}: {e}", tmp_path.display()))?;
@@ -521,6 +625,41 @@ mod tests {
         assert_eq!(lang_display_name("hi"), "Hindi (hi)");
         assert_eq!(lang_display_name("ml"), "Malayalam (ml)");
         assert_eq!(lang_display_name("xx"), "XX");
+    }
+
+    #[test]
+    fn preserves_commands_section_across_parse_and_serialize() {
+        let input = "\
+            hotkey_vk=0x77\n\
+            flow_launcher_enabled=true\n\
+            flow_launcher_wake_words=hey jarvis,hey launcher\n\
+            \n\
+            [commands]\n\
+            ssh prod = > ssh root@prod.example.com\n\
+            open notes = obsidian\n";
+        let cfg = Config::parse_str(input);
+        assert_eq!(cfg.flow_launcher_wake_words, vec!["hey jarvis", "hey launcher"]);
+        assert!(cfg.raw_commands_section.contains("ssh prod = > ssh root@prod.example.com"));
+        let serialized = cfg.serialize(None);
+        assert!(serialized.contains("[commands]"));
+        assert!(serialized.contains("ssh prod = > ssh root@prod.example.com"));
+        assert!(serialized.contains("open notes = obsidian"));
+    }
+
+    #[test]
+    fn example_config_template_parses_cleanly() {
+        let template = include_str!("../tinyasr-dictate.example.cfg");
+        let cfg = Config::parse_str(template);
+        assert_eq!(cfg.hotkey_vk, DEFAULT_HOTKEY_VK);
+        assert_eq!(cfg.talk_mode, TalkMode::Hold);
+        assert_eq!(cfg.output_mode, OutputMode::AutoPaste);
+        assert!(cfg.smart_format);
+        assert!(cfg.auto_pause_media);
+        assert!(!cfg.debug_log);
+        assert!(cfg.flow_launcher_enabled);
+        assert_eq!(cfg.flow_launcher_hotkey, "Alt+S");
+        assert_eq!(cfg.flow_launcher_wake_words, vec!["hey jarvis", "hey launcher"]);
+        assert!(cfg.raw_commands_section.contains("vscode here"));
     }
 
     #[test]
