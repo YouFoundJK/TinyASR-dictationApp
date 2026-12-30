@@ -251,6 +251,13 @@ impl Models {
     fn eou(&self, turn: &[f32], lang: usize) -> Option<f32> {
         self.asr.full_head(turn, lang).1
     }
+
+    /// P(the speaker has finished their turn) for `turn` (16 kHz mono, <= 30 s).
+    /// Returns `None` if the loaded `.tzf` model has no end-of-turn head or `turn` is too short.
+    pub fn end_of_turn(&self, turn: &[f32], lang: &str) -> Option<f32> {
+        let k = self.one_lang(lang).ok()?;
+        self.with_threads(|| self.eou(turn, k))
+    }
 }
 
 /// Session settings.

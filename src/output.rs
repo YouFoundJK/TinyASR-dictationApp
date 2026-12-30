@@ -11,8 +11,8 @@ use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput,
-    VK_CONTROL, VK_RETURN,
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+    KEYEVENTF_UNICODE, SendInput, VK_CONTROL, VK_MEDIA_PLAY_PAUSE, VK_RETURN, VK_SHIFT,
 };
 
 use crate::config::OutputMode;
@@ -20,17 +20,30 @@ use crate::config::OutputMode;
 const CF_UNICODETEXT: u32 = 13;
 const VK_V: u16 = 0x56;
 
+#[allow(dead_code)]
 pub fn deliver_text(text: &str, mode: OutputMode) -> Result<(), String> {
-    let text = text.trim();
-    if text.is_empty() {
+    deliver_text_ex(text, mode, false)
+}
+
+pub fn deliver_text_ex(text: &str, mode: OutputMode, leading_space: bool) -> Result<(), String> {
+    let trimmed = text.trim_matches([' ', '\t', '\r']);
+    if trimmed.is_empty() {
         return Ok(());
     }
 
+    let owned;
+    let payload = if leading_space && mode != OutputMode::Clipboard && !trimmed.starts_with('\n') {
+        owned = format!(" {trimmed}");
+        owned.as_str()
+    } else {
+        trimmed
+    };
+
     match mode {
-        OutputMode::Clipboard => set_clipboard_text(text),
+        OutputMode::Clipboard => set_clipboard_text(payload),
         OutputMode::AutoPaste => {
             let saved = get_clipboard_text();
-            set_clipboard_text(text)?;
+            set_clipboard_text(payload)?;
             // Small pause so Windows clipboard viewers settle before Ctrl+V.
             thread::sleep(Duration::from_millis(20));
             send_ctrl_v()?;
@@ -40,8 +53,26 @@ pub fn deliver_text(text: &str, mode: OutputMode) -> Result<(), String> {
             }
             Ok(())
         }
-        OutputMode::SendInput => send_unicode_text(text),
+        OutputMode::SendInput => send_unicode_text(payload),
     }
+}
+
+pub fn send_media_play_pause() -> Result<(), String> {
+    let inputs = [
+        make_key_input(VK_MEDIA_PLAY_PAUSE, 0, KEYEVENTF_EXTENDEDKEY),
+        make_key_input(VK_MEDIA_PLAY_PAUSE, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+    ];
+    let sent = unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            size_of::<INPUT>() as i32,
+        )
+    };
+    if sent != inputs.len() as u32 {
+        return Err("SendInput failed for VK_MEDIA_PLAY_PAUSE".to_string());
+    }
+    Ok(())
 }
 
 fn open_clipboard_retry() -> Result<(), String> {
@@ -164,8 +195,11 @@ fn send_unicode_text(text: &str) -> Result<(), String> {
             continue;
         }
         if unit == b'\n' as u16 {
+            // Shift+Enter inserts a newline without submitting chat prompts (Slack, Discord, Antigravity, etc.).
+            inputs.push(make_key_input(VK_SHIFT, 0, 0));
             inputs.push(make_key_input(VK_RETURN, 0, 0));
             inputs.push(make_key_input(VK_RETURN, 0, KEYEVENTF_KEYUP));
+            inputs.push(make_key_input(VK_SHIFT, 0, KEYEVENTF_KEYUP));
         } else {
             inputs.push(make_key_input(0, unit, KEYEVENTF_UNICODE));
             inputs.push(make_key_input(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));

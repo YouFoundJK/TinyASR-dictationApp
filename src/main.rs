@@ -3,15 +3,17 @@
 mod audio;
 mod bootstrap;
 mod config;
+mod debug_log;
 mod engine;
 mod format;
+mod handsfree;
 mod hotkey;
 mod output;
 mod ui;
 
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
 use windows_sys::Win32::System::Threading::CreateMutexW;
@@ -86,15 +88,26 @@ fn main() {
     }
 
     let notify_hwnd = Arc::new(AtomicIsize::new(0));
-    let (worker_tx, worker_handle) =
-        engine::spawn_worker(models_dir, cfg.threads, Arc::clone(&notify_hwnd));
+    let debug_logger = Arc::new(debug_log::DebugLogger::new(cfg.debug_log));
+    let pending_hf_jobs = Arc::new(AtomicUsize::new(0));
+    let (worker_tx, worker_handle) = engine::spawn_worker(
+        models_dir.clone(),
+        cfg.threads,
+        Arc::clone(&notify_hwnd),
+        Arc::clone(&debug_logger),
+        Arc::clone(&pending_hf_jobs),
+    );
 
     let mut hwnd_raw: isize = 0;
     let main_hwnd = match ui::run(
         cfg.clone(),
+        models_dir,
         available_langs,
         has_lid,
         worker_tx.clone(),
+        Arc::clone(&notify_hwnd),
+        Arc::clone(&debug_logger),
+        Arc::clone(&pending_hf_jobs),
         &mut hwnd_raw,
     ) {
         Ok(h) => h,

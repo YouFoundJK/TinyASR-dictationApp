@@ -1,18 +1,24 @@
 use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
+use std::path::PathBuf;
 use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 
 use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CreateBitmap,
     CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen,
     CreateRoundRectRgn, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, DrawTextW,
-    Ellipse, EndPaint, FillRect, HBRUSH, HFONT, HGDIOBJ, InvalidateRect, PAINTSTRUCT, PS_SOLID,
-    RoundRect, SRCCOPY, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
+    Ellipse, EndPaint, FillRect, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, PAINTSTRUCT, PS_SOLID,
+    RoundRect, SRCCOPY, SelectObject, SetBkColor, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
     DT_LEFT, DT_SINGLELINE, DT_VCENTER,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows_sys::Win32::UI::Controls::SetWindowTheme;
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     Shell_NotifyIconW,
@@ -21,22 +27,29 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING,
     CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CreateIconIndirect, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
-    ES_AUTOHSCROLL, ES_READONLY, GetCursorPos, GetMessageW, GetSystemMetrics, HICON, HMENU,
+    ES_AUTOHSCROLL, ES_MULTILINE, ES_READONLY, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, HICON, HMENU,
     HWND_TOPMOST, ICON_BIG, ICON_SMALL, ICONINFO, IDC_ARROW, KillTimer, LWA_ALPHA, LoadCursorW,
     MENU_ITEM_FLAGS, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PostQuitMessage,
     RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SW_HIDE, SW_SHOW,
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow,
     SetLayeredWindowAttributes, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow,
     SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage,
-    WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_RBUTTONUP,
+    WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_PAINT, WM_RBUTTONUP,
     WM_SETFONT, WM_SETICON, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_GROUP, WS_POPUP,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::audio::Recorder;
 use crate::config::{Config, OutputMode, TalkMode, lang_display_name, vk_to_name};
-use crate::engine::{EngineCmd, STATUS_ERROR, WM_APP_STATUS};
+use crate::debug_log::DebugLogger;
+use crate::engine::{
+    EngineCmd, HF_STATE_SPEECH_END, HF_STATE_SPEECH_START, STATUS_ARM_HANDS_FREE,
+    STATUS_DISARM_HANDS_FREE, STATUS_ERROR, STATUS_SHOW_VOICE_COMMANDS, TranscribeSource,
+    WM_APP_HF_STATE, WM_APP_STATUS,
+};
+use crate::handsfree::{HandsFreeHandle, HandsFreeRuntimeCfg};
 use crate::hotkey::{HotkeyHook, WM_APP_HOTKEY_DOWN, WM_APP_HOTKEY_UP, WM_APP_KEY_CAPTURED};
 
 const WM_APP_TRAY: u32 = WM_APP + 10;
@@ -50,6 +63,10 @@ const IDM_OUT_AUTOPASTE: usize = 1030;
 const IDM_OUT_SENDINPUT: usize = 1031;
 const IDM_OUT_CLIPBOARD: usize = 1032;
 const IDM_SMART_FORMAT: usize = 1040;
+const IDM_VOICE_COMMANDS: usize = 1041;
+const IDM_HANDS_FREE: usize = 1042;
+const IDM_AUTO_PAUSE: usize = 1043;
+const IDM_DEBUG_LOG: usize = 1044;
 const IDM_LANG_BASE: usize = 1100;
 
 // Settings dialog control IDs
@@ -60,8 +77,14 @@ const IDC_TALK_TOGGLE: isize = 2004;
 const IDC_LANG_COMBO: isize = 2005;
 const IDC_OUT_COMBO: isize = 2006;
 const IDC_SMART_FORMAT: isize = 2009;
+const IDC_AUTO_PAUSE: isize = 2010;
+const IDC_DEBUG_LOG: isize = 2011;
 const IDC_BTN_SAVE: isize = 2007;
 const IDC_BTN_CANCEL: isize = 2008;
+
+// Help window control IDs
+const IDC_HELP_EDIT: isize = 2101;
+const IDC_HELP_CLOSE: isize = 2102;
 
 const BST_CHECKED: usize = 1;
 const COLOR_BTNFACE_BRUSH: isize = 15 + 1;
@@ -89,21 +112,34 @@ enum IconGlyph {
 
 struct AppState {
     config: Config,
+    models_dir: PathBuf,
     lang_options: Vec<String>,
     status: AppStatus,
     anim_tick: u32,
     bar_levels: [f32; 4],
     recorder: Option<Recorder>,
+    hands_free: Option<HandsFreeHandle>,
+    hf_speaking: bool,
+    manual_from_hf: bool,
+    notify_hwnd: Arc<AtomicIsize>,
+    debug_logger: Arc<DebugLogger>,
+    pending_hf_jobs: Arc<AtomicUsize>,
     worker_tx: Sender<EngineCmd>,
     hinstance: HINSTANCE,
     main_hwnd: HWND,
     dot_hwnd: HWND,
     settings_hwnd: HWND,
+    help_hwnd: HWND,
     icon_idle: HICON,
+    icon_armed: HICON,
     icon_rec: HICON,
     icon_busy: HICON,
     font: HFONT,
     pill_font: HFONT,
+    dark_bg_brush: HBRUSH,
+    dark_ctrl_brush: HBRUSH,
+    help_dark: bool,
+    settings_dark: bool,
     pending_vk: u32,
     capturing_key: bool,
     last_info: String,
@@ -121,11 +157,71 @@ fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
+const DARK_BG_COLOR: COLORREF = 0x0022_1E1E; // rgb(0x1E, 0x1E, 0x22)
+const DARK_CTRL_COLOR: COLORREF = 0x002C_2626; // rgb(0x26, 0x26, 0x2C)
+const DARK_TEXT_COLOR: COLORREF = 0x00F5_F2F0; // rgb(0xF0, 0xF2, 0xF5)
+
+fn is_windows_dark_mode() -> bool {
+    let subkey = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    let value_name = wide("AppsUseLightTheme");
+    let mut data: u32 = 1;
+    let mut size: u32 = size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value_name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            ptr::null_mut(),
+            &mut data as *mut u32 as *mut _,
+            &mut size,
+        )
+    };
+    status == 0 && data == 0
+}
+
+fn apply_window_theme(hwnd: HWND, dark: bool) {
+    let flag: i32 = if dark { 1 } else { 0 };
+    unsafe {
+        let hr = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            &flag as *const i32 as *const _,
+            size_of::<i32>() as u32,
+        );
+        if hr != 0 {
+            // Fallback for older Windows 10 builds (1809-1909)
+            DwmSetWindowAttribute(
+                hwnd,
+                19,
+                &flag as *const i32 as *const _,
+                size_of::<i32>() as u32,
+            );
+        }
+    }
+}
+
+fn apply_control_theme(ctrl: HWND, dark: bool) {
+    unsafe {
+        if dark {
+            let theme = wide("DarkMode_Explorer");
+            SetWindowTheme(ctrl, theme.as_ptr(), ptr::null());
+        } else {
+            SetWindowTheme(ctrl, ptr::null(), ptr::null());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     config: Config,
+    models_dir: PathBuf,
     available_langs: Vec<String>,
     has_lid: bool,
     worker_tx: Sender<EngineCmd>,
+    notify_hwnd: Arc<AtomicIsize>,
+    debug_logger: Arc<DebugLogger>,
+    pending_hf_jobs: Arc<AtomicUsize>,
     hwnd_out: &mut isize,
 ) -> Result<HWND, String> {
     let mut lang_options = Vec::new();
@@ -139,12 +235,20 @@ pub fn run(
     let main_class = wide("TinyAsrDictateMain");
     let dot_class = wide("TinyAsrDictateDot");
     let settings_class = wide("TinyAsrDictateSettings");
+    let help_class = wide("TinyAsrDictateHelp");
 
     let icon_idle = create_app_icon(
         (0x12, 0x26, 0x2E),
         IconGlyph::Mic {
             fg: (0xF2, 0xF7, 0xF8),
             accent: (0x3D, 0xD5, 0xB8),
+        },
+    );
+    let icon_armed = create_app_icon(
+        (0x14, 0x7D, 0x64),
+        IconGlyph::Mic {
+            fg: (0xFF, 0xFF, 0xFF),
+            accent: (0x9C, 0xF6, 0xDF),
         },
     );
     let icon_rec = create_app_icon(
@@ -210,6 +314,22 @@ pub fn run(
         };
         RegisterClassExW(&wc_settings);
 
+        let wc_help = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(help_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: icon_idle,
+            hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
+            hbrBackground: COLOR_BTNFACE_BRUSH as HBRUSH,
+            lpszMenuName: ptr::null(),
+            lpszClassName: help_class.as_ptr(),
+            hIconSm: icon_idle,
+        };
+        RegisterClassExW(&wc_help);
+
         let main_hwnd = CreateWindowExW(
             0,
             main_class.as_ptr(),
@@ -225,6 +345,18 @@ pub fn run(
             ptr::null(),
         );
         if main_hwnd.is_null() {
+            if !icon_idle.is_null() {
+                DestroyIcon(icon_idle);
+            }
+            if !icon_armed.is_null() {
+                DestroyIcon(icon_armed);
+            }
+            if !icon_rec.is_null() {
+                DestroyIcon(icon_rec);
+            }
+            if !icon_busy.is_null() {
+                DestroyIcon(icon_busy);
+            }
             return Err("Failed to create message window".to_string());
         }
 
@@ -244,32 +376,49 @@ pub fn run(
         );
         if !dot_hwnd.is_null() {
             let rgn = CreateRoundRectRgn(0, 0, PILL_W + 1, PILL_H + 1, PILL_H, PILL_H);
-            SetWindowRgn(dot_hwnd, rgn, 0);
+            if SetWindowRgn(dot_hwnd, rgn, 0) == 0 && !rgn.is_null() {
+                DeleteObject(rgn as HGDIOBJ);
+            }
             SetLayeredWindowAttributes(dot_hwnd, 0, 238, LWA_ALPHA);
         }
 
         let font = create_ui_font(-13, 400);
         let pill_font = create_ui_font(-13, 600);
+        let dark_bg_brush = CreateSolidBrush(DARK_BG_COLOR);
+        let dark_ctrl_brush = CreateSolidBrush(DARK_CTRL_COLOR);
 
         let pending_vk = config.hotkey_vk;
         APP_STATE.with(|cell| {
             *cell.borrow_mut() = Some(AppState {
                 config,
+                models_dir,
                 lang_options,
                 status: AppStatus::Idle,
                 anim_tick: 0,
                 bar_levels: [0.0; 4],
                 recorder: None,
+                hands_free: None,
+                hf_speaking: false,
+                manual_from_hf: false,
+                notify_hwnd,
+                debug_logger,
+                pending_hf_jobs,
                 worker_tx,
                 hinstance,
                 main_hwnd,
                 dot_hwnd,
                 settings_hwnd: ptr::null_mut(),
+                help_hwnd: ptr::null_mut(),
                 icon_idle,
+                icon_armed,
                 icon_rec,
                 icon_busy,
                 font,
                 pill_font,
+                dark_bg_brush,
+                dark_ctrl_brush,
+                help_dark: false,
+                settings_dark: false,
                 pending_vk,
                 capturing_key: false,
                 last_info: String::new(),
@@ -457,10 +606,12 @@ fn fill_tooltip(tip: &mut [u16; 128], text: &str) {
 
 fn build_tooltip(state: &AppState) -> String {
     let key = vk_to_name(state.config.hotkey_vk);
-    let status = match state.status {
-        AppStatus::Idle => "Ready",
-        AppStatus::Recording => "Listening...",
-        AppStatus::Transcribing => "Transcribing...",
+    let status = match (state.status, state.hands_free.is_some(), state.hf_speaking) {
+        (AppStatus::Recording, _, _) => "Listening...",
+        (AppStatus::Transcribing, _, _) => "Transcribing...",
+        (AppStatus::Idle, true, true) => "Hands-Free (Listening...)",
+        (AppStatus::Idle, true, false) => "Hands-Free (Armed)",
+        (AppStatus::Idle, false, _) => "Ready",
     };
     let mut s = format!(
         "TinyASR Dictate [{status}] — {key} ({}, {})",
@@ -495,10 +646,11 @@ fn update_tray_icon(st: &AppState) {
         nid.hWnd = st.main_hwnd;
         nid.uID = TRAY_ICON_ID;
         nid.uFlags = NIF_ICON | NIF_TIP;
-        nid.hIcon = match st.status {
-            AppStatus::Idle => st.icon_idle,
-            AppStatus::Recording => st.icon_rec,
-            AppStatus::Transcribing => st.icon_busy,
+        nid.hIcon = match (st.status, st.hands_free.is_some(), st.hf_speaking) {
+            (AppStatus::Recording, _, _) | (AppStatus::Idle, true, true) => st.icon_rec,
+            (AppStatus::Transcribing, _, _) => st.icon_busy,
+            (AppStatus::Idle, true, false) => st.icon_armed,
+            (AppStatus::Idle, false, _) => st.icon_idle,
         };
         fill_tooltip(&mut nid.szTip, &build_tooltip(st));
         Shell_NotifyIconW(NIM_MODIFY, &nid);
@@ -519,45 +671,50 @@ fn position_and_show_pill(st: &mut AppState) {
     if st.dot_hwnd.is_null() {
         return;
     }
+    let show_pill = st.status != AppStatus::Idle || (st.hands_free.is_some() && st.hf_speaking);
+    let needs_anim = show_pill;
     unsafe {
-        match st.status {
-            AppStatus::Idle => {
+        if !show_pill {
+            st.bar_levels = [0.0; 4];
+            KillTimer(st.dot_hwnd, TIMER_ANIM_ID);
+            ShowWindow(st.dot_hwnd, SW_HIDE);
+        } else {
+            st.anim_tick = 0;
+            if !needs_anim {
                 st.bar_levels = [0.0; 4];
                 KillTimer(st.dot_hwnd, TIMER_ANIM_ID);
-                ShowWindow(st.dot_hwnd, SW_HIDE);
             }
-            AppStatus::Recording | AppStatus::Transcribing => {
-                st.anim_tick = 0;
-                st.bar_levels = [0.0; 4];
-                let mut wa: RECT = zeroed();
-                let ok = SystemParametersInfoW(
-                    SPI_GETWORKAREA,
-                    0,
-                    &mut wa as *mut RECT as *mut _,
-                    0,
-                );
-                let (x, y) = if ok != 0 {
-                    let cx = (wa.left + wa.right - PILL_W) / 2;
-                    let by = wa.bottom - PILL_H - 18;
-                    (cx, by)
-                } else {
-                    let sx = GetSystemMetrics(SM_CXSCREEN);
-                    let sy = GetSystemMetrics(SM_CYSCREEN);
-                    ((sx - PILL_W) / 2, sy - PILL_H - 64)
-                };
-                SetWindowPos(
-                    st.dot_hwnd,
-                    HWND_TOPMOST,
-                    x,
-                    y,
-                    PILL_W,
-                    PILL_H,
-                    SWP_NOACTIVATE | SWP_NOSIZE | SWP_SHOWWINDOW,
-                );
-                ShowWindow(st.dot_hwnd, SW_SHOWNOACTIVATE);
+            let mut wa: RECT = zeroed();
+            let ok = SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                &mut wa as *mut RECT as *mut _,
+                0,
+            );
+            let sy = GetSystemMetrics(SM_CYSCREEN);
+            let (x, y) = if ok != 0 {
+                let cx = (wa.left + wa.right - PILL_W) / 2;
+                let margin = if wa.bottom >= sy - 8 { 64 } else { 22 };
+                let by = wa.bottom - PILL_H - margin;
+                (cx, by)
+            } else {
+                let sx = GetSystemMetrics(SM_CXSCREEN);
+                ((sx - PILL_W) / 2, sy - PILL_H - 64)
+            };
+            SetWindowPos(
+                st.dot_hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                PILL_W,
+                PILL_H,
+                SWP_NOACTIVATE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            ShowWindow(st.dot_hwnd, SW_SHOWNOACTIVATE);
+            if needs_anim {
                 SetTimer(st.dot_hwnd, TIMER_ANIM_ID, TIMER_ANIM_MS, None);
-                InvalidateRect(st.dot_hwnd, ptr::null(), 0);
             }
+            InvalidateRect(st.dot_hwnd, ptr::null(), 0);
         }
     }
 }
@@ -568,8 +725,83 @@ fn set_status(st: &mut AppState, status: AppStatus) {
     position_and_show_pill(st);
 }
 
+fn arm_hands_free(st: &mut AppState) {
+    if st.hands_free.is_some() {
+        update_tray_icon(st);
+        position_and_show_pill(st);
+        return;
+    }
+    let runtime_cfg = HandsFreeRuntimeCfg {
+        lang_mode: st.config.lang_mode.clone(),
+        lid_langs: st.config.lid_langs.clone(),
+        output_mode: st.config.output_mode,
+        smart_format: st.config.smart_format,
+        auto_pause_media: st.config.auto_pause_media,
+    };
+    let _ = st.worker_tx.send(EngineCmd::ResetSpacing);
+    match HandsFreeHandle::start(
+        st.models_dir.clone(),
+        runtime_cfg,
+        st.worker_tx.clone(),
+        Arc::clone(&st.notify_hwnd),
+        Arc::clone(&st.debug_logger),
+        Arc::clone(&st.pending_hf_jobs),
+    ) {
+        Ok(handle) => {
+            st.hands_free = Some(handle);
+            st.hf_speaking = false;
+            st.manual_from_hf = false;
+            st.last_info = "Hands-Free armed".to_string();
+            update_tray_icon(st);
+            position_and_show_pill(st);
+        }
+        Err(err) => {
+            st.last_info = format!("Hands-Free error: {err}");
+            update_tray_icon(st);
+            position_and_show_pill(st);
+        }
+    }
+}
+
+fn disarm_hands_free(st: &mut AppState) {
+    let _ = st.worker_tx.send(EngineCmd::ResetSpacing);
+    if let Some(hf) = st.hands_free.take() {
+        if st.manual_from_hf {
+            let _ = hf.end_manual_capture();
+            st.manual_from_hf = false;
+            if st.status == AppStatus::Recording {
+                st.status = AppStatus::Idle;
+            }
+        }
+        st.hf_speaking = false;
+        hf.stop();
+        st.last_info = "Hands-Free off".to_string();
+    }
+    update_tray_icon(st);
+    position_and_show_pill(st);
+}
+
+fn sync_hf_runtime_cfg(st: &AppState) {
+    if let Some(hf) = &st.hands_free {
+        hf.update_cfg(|c| {
+            c.lang_mode = st.config.lang_mode.clone();
+            c.lid_langs = st.config.lid_langs.clone();
+            c.output_mode = st.config.output_mode;
+            c.smart_format = st.config.smart_format;
+            c.auto_pause_media = st.config.auto_pause_media;
+        });
+    }
+}
+
 fn start_recording(st: &mut AppState) {
     if st.status != AppStatus::Idle {
+        return;
+    }
+    if let Some(hf) = &st.hands_free {
+        hf.begin_manual_capture();
+        st.manual_from_hf = true;
+        st.hf_speaking = false;
+        set_status(st, AppStatus::Recording);
         return;
     }
     match Recorder::start() {
@@ -585,10 +817,19 @@ fn start_recording(st: &mut AppState) {
 }
 
 fn stop_recording_and_transcribe(st: &mut AppState) {
-    let Some(rec) = st.recorder.take() else {
-        return;
+    let audio = if st.manual_from_hf {
+        st.manual_from_hf = false;
+        if let Some(hf) = &st.hands_free {
+            hf.end_manual_capture()
+        } else {
+            return;
+        }
+    } else {
+        let Some(rec) = st.recorder.take() else {
+            return;
+        };
+        rec.stop()
     };
-    let audio = rec.stop();
     if audio.len() < 2_400 {
         set_status(st, AppStatus::Idle);
         return;
@@ -600,6 +841,7 @@ fn stop_recording_and_transcribe(st: &mut AppState) {
         lid_langs: st.config.lid_langs.clone(),
         output_mode: st.config.output_mode,
         smart_format: st.config.smart_format,
+        source: TranscribeSource::Manual,
     });
 }
 
@@ -619,6 +861,7 @@ fn show_tray_menu(st: &AppState) {
         };
 
         append(menu, MF_STRING, IDM_SETTINGS, "Settings...");
+        append(menu, check(st.hands_free.is_some()), IDM_HANDS_FREE, "Hands-Free Mode");
         append(menu, MF_SEPARATOR, 0, "");
 
         let talk_menu = CreatePopupMenu();
@@ -644,6 +887,9 @@ fn show_tray_menu(st: &AppState) {
         append(menu, MF_POPUP, out_menu as usize, "Text Output");
 
         append(menu, check(st.config.smart_format), IDM_SMART_FORMAT, "Smart Formatting (Lists & Cleanup)");
+        append(menu, check(st.config.auto_pause_media), IDM_AUTO_PAUSE, "Auto-Pause Media (Hands-Free)");
+        append(menu, check(st.config.debug_log), IDM_DEBUG_LOG, "Debug Logging (tinyasr-debug.log)");
+        append(menu, MF_STRING, IDM_VOICE_COMMANDS, "Voice Commands...");
 
         append(menu, MF_SEPARATOR, 0, "");
         append(menu, MF_STRING, IDM_EXIT, "Exit");
@@ -653,6 +899,204 @@ fn show_tray_menu(st: &AppState) {
         SetForegroundWindow(st.main_hwnd);
         TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, st.main_hwnd, ptr::null());
         DestroyMenu(menu);
+    }
+}
+
+fn open_help_window(st: &mut AppState) {
+    if !st.help_hwnd.is_null() {
+        unsafe {
+            ShowWindow(st.help_hwnd, SW_SHOW);
+            SetForegroundWindow(st.help_hwnd);
+        }
+        return;
+    }
+
+    let class = wide("TinyAsrDictateHelp");
+    let title = wide("TinyASR Dictate — Voice Commands");
+    let w = 460;
+    let h = 410;
+    let (x, y) = unsafe {
+        let sx = GetSystemMetrics(SM_CXSCREEN);
+        let sy = GetSystemMetrics(SM_CYSCREEN);
+        ((sx - w) / 2, (sy - h) / 2)
+    };
+
+    let body = "Smart Formatting Voice Commands (0 MB RAM, instant)\r\n\
+                Keep this window open while dictating. Press Esc or Close to free it.\r\n\r\n\
+                Lists & Structure:\r\n\
+                  • \"bullet point\" / \"new bullet\"  →  - \r\n\
+                  • \"item one\" / \"one,\" (most reliable at start)  →  1. \r\n\
+                  • \"number one\" .. \"number twenty\", \"no. 1\", \"#1\"  →  1. \r\n\
+                  • \"next item\" / \"next point\" / \"next number\"  →  auto-increments\r\n\
+                  • \"todo\" / \"to do\" / \"to-do\" / \"checkbox\"  →  - [ ] \r\n\
+                  • \"new line\" / \"next line\" / \"line break\"  →  line break (no submit)\r\n\
+                  • \"new paragraph\" / \"paragraph break\"  →  blank line\r\n\r\n\
+                Punctuation & Wrappers:\r\n\
+                  • \"question mark\" / \"exclamation mark\"  →  ? / !\r\n\
+                  • \"colon\" / \"semicolon\" / \"ellipsis\" (\"dot dot dot\")  →  : / ; / ...\r\n\
+                  • \"open quote\" / \"close quote\"  →  \"...\"\r\n\
+                  • \"open paren\" / \"close paren\"  →  (...)\r\n\r\n\
+                Automatic Cleanup:\r\n\
+                  • Removes standalone fillers (um, uh, erm, hmm)\r\n\
+                  • Collapses immediate stutters (\"the the\" → \"the\")\r\n\
+                  • \"scratch that\" removes the previous phrase\r\n\
+                  • Auto-capitalizes after breaks and list markers\r\n\r\n\
+                Hands-Free & App Control:\r\n\
+                  • Hold/tap hotkey + \"wake up listener\"  →  arm Hands-Free\r\n\
+                  • \"stop listening\" / \"go to sleep\"  →  disarm (0% CPU)\r\n\
+                  • \"show voice commands\" / \"voice commands help\"  →  open this window\r\n\r\n\
+                Note: Common words like \"task\" are intentionally never auto-triggered.";
+
+    unsafe {
+        let dark = is_windows_dark_mode();
+        st.help_dark = dark;
+        let hwnd = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            title.as_ptr(),
+            WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            x,
+            y,
+            w,
+            h,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            st.hinstance,
+            ptr::null(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+        st.help_hwnd = hwnd;
+        apply_window_theme(hwnd, dark);
+
+        windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+            hwnd,
+            WM_SETICON,
+            ICON_SMALL as WPARAM,
+            st.icon_idle as LPARAM,
+        );
+        windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+            hwnd,
+            WM_SETICON,
+            ICON_BIG as WPARAM,
+            st.icon_idle as LPARAM,
+        );
+
+        let font = st.font;
+        let edit = CreateWindowExW(
+            0,
+            wide("EDIT").as_ptr(),
+            wide(body).as_ptr(),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_VSCROLL
+                | WS_TABSTOP
+                | ES_MULTILINE as u32
+                | ES_READONLY as u32
+                | windows_sys::Win32::UI::WindowsAndMessaging::WS_BORDER,
+            14,
+            14,
+            416,
+            312,
+            hwnd,
+            IDC_HELP_EDIT as HMENU,
+            st.hinstance,
+            ptr::null(),
+        );
+        windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(edit, WM_SETFONT, font as WPARAM, 1);
+        apply_control_theme(edit, dark);
+
+        let btn_close = CreateWindowExW(
+            0,
+            wide("BUTTON").as_ptr(),
+            wide("Close").as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+            346,
+            336,
+            84,
+            28,
+            hwnd,
+            IDC_HELP_CLOSE as HMENU,
+            st.hinstance,
+            ptr::null(),
+        );
+        windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(btn_close, WM_SETFONT, font as WPARAM, 1);
+        apply_control_theme(btn_close, dark);
+
+        SetForegroundWindow(hwnd);
+    }
+}
+
+unsafe extern "system" fn help_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => {
+            if let Some(brush) = with_state(|st| st.help_dark.then_some(st.dark_bg_brush)).flatten()
+            {
+                let hdc = wparam as HDC;
+                let mut rc: RECT = unsafe { zeroed() };
+                unsafe {
+                    GetClientRect(hwnd, &mut rc);
+                    FillRect(hdc, &rc, brush);
+                }
+                return 1;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN => {
+            if let Some((dark, bg, ctrl_bg)) =
+                with_state(|st| (st.help_dark, st.dark_bg_brush, st.dark_ctrl_brush))
+                && dark
+            {
+                let hdc = wparam as HDC;
+                let is_help_edit = msg != WM_CTLCOLORBTN;
+                let (bk_col, brush) = if is_help_edit {
+                    (DARK_CTRL_COLOR, ctrl_bg)
+                } else {
+                    (DARK_BG_COLOR, bg)
+                };
+                unsafe {
+                    SetTextColor(hdc, DARK_TEXT_COLOR);
+                    SetBkColor(hdc, bk_col);
+                }
+                return brush as LRESULT;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_COMMAND => {
+            if (wparam & 0xFFFF) as isize == IDC_HELP_CLOSE {
+                unsafe {
+                    DestroyWindow(hwnd);
+                }
+            }
+            0
+        }
+        WM_KEYDOWN => {
+            if wparam == 0x1B {
+                unsafe {
+                    DestroyWindow(hwnd);
+                }
+            }
+            0
+        }
+        WM_CLOSE => {
+            unsafe {
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_DESTROY => {
+            with_state(|st| {
+                st.help_hwnd = ptr::null_mut();
+            });
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
 
@@ -671,7 +1115,7 @@ fn open_settings_dialog(st: &mut AppState) {
     let class = wide("TinyAsrDictateSettings");
     let title = wide("TinyASR Dictate — Settings");
     let w = 360;
-    let h = 282;
+    let h = 336;
     let (x, y) = unsafe {
         let sx = GetSystemMetrics(SM_CXSCREEN);
         let sy = GetSystemMetrics(SM_CYSCREEN);
@@ -679,6 +1123,8 @@ fn open_settings_dialog(st: &mut AppState) {
     };
 
     unsafe {
+        let dark = is_windows_dark_mode();
+        st.settings_dark = dark;
         let hwnd = CreateWindowExW(
             0,
             class.as_ptr(),
@@ -697,6 +1143,7 @@ fn open_settings_dialog(st: &mut AppState) {
             return;
         }
         st.settings_hwnd = hwnd;
+        apply_window_theme(hwnd, dark);
 
         windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
             hwnd,
@@ -714,6 +1161,7 @@ fn open_settings_dialog(st: &mut AppState) {
         let font = st.font;
         let apply_font = |ctrl: HWND| {
             windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(ctrl, WM_SETFONT, font as WPARAM, 1);
+            apply_control_theme(ctrl, dark);
         };
         let label = |text: &str, lx: i32, ly: i32, lw: i32, lh: i32| {
             let h = CreateWindowExW(
@@ -889,13 +1337,61 @@ fn open_settings_dialog(st: &mut AppState) {
             );
         }
 
+        let cb_auto_pause = CreateWindowExW(
+            0,
+            wide("BUTTON").as_ptr(),
+            wide("Auto-pause media in Hands-Free mode").as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+            16,
+            200,
+            320,
+            22,
+            hwnd,
+            IDC_AUTO_PAUSE as HMENU,
+            st.hinstance,
+            ptr::null(),
+        );
+        apply_font(cb_auto_pause);
+        if st.config.auto_pause_media {
+            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+                cb_auto_pause,
+                BM_SETCHECK,
+                BST_CHECKED as WPARAM,
+                0,
+            );
+        }
+
+        let cb_debug_log = CreateWindowExW(
+            0,
+            wide("BUTTON").as_ptr(),
+            wide("Enable debug logging (tinyasr-debug.log)").as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+            16,
+            226,
+            320,
+            22,
+            hwnd,
+            IDC_DEBUG_LOG as HMENU,
+            st.hinstance,
+            ptr::null(),
+        );
+        apply_font(cb_debug_log);
+        if st.config.debug_log {
+            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+                cb_debug_log,
+                BM_SETCHECK,
+                BST_CHECKED as WPARAM,
+                0,
+            );
+        }
+
         let btn_save = CreateWindowExW(
             0,
             wide("BUTTON").as_ptr(),
             wide("Save").as_ptr(),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
             162,
-            210,
+            262,
             84,
             28,
             hwnd,
@@ -911,7 +1407,7 @@ fn open_settings_dialog(st: &mut AppState) {
             wide("Cancel").as_ptr(),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
             254,
-            210,
+            262,
             84,
             28,
             hwnd,
@@ -981,6 +1477,34 @@ unsafe extern "system" fn main_wnd_proc(
             });
             0
         }
+        WM_APP_HF_STATE => {
+            match wparam {
+                HF_STATE_SPEECH_START => {
+                    with_state(|st| {
+                        if st.hands_free.is_some() && !st.manual_from_hf {
+                            st.hf_speaking = true;
+                            update_tray_icon(st);
+                            position_and_show_pill(st);
+                        }
+                    });
+                }
+                HF_STATE_SPEECH_END => {
+                    let queued = lparam != 0;
+                    with_state(|st| {
+                        if st.hands_free.is_some() {
+                            st.hf_speaking = false;
+                            if queued && st.status == AppStatus::Idle {
+                                st.status = AppStatus::Transcribing;
+                            }
+                            update_tray_icon(st);
+                            position_and_show_pill(st);
+                        }
+                    });
+                }
+                _ => {}
+            }
+            0
+        }
         WM_APP_STATUS => {
             let ptr = lparam as *mut String;
             let text = if !ptr.is_null() {
@@ -989,12 +1513,53 @@ unsafe extern "system" fn main_wnd_proc(
                 String::new()
             };
             with_state(|st| {
-                if wparam == STATUS_ERROR {
-                    st.last_info = format!("Error: {text}");
-                } else if !text.is_empty() {
-                    st.last_info = text;
+                let pending = st.pending_hf_jobs.load(Ordering::Acquire);
+                match wparam {
+                    STATUS_ARM_HANDS_FREE => {
+                        if st.status == AppStatus::Transcribing && pending == 0 {
+                            st.status = AppStatus::Idle;
+                        }
+                        arm_hands_free(st);
+                    }
+                    STATUS_DISARM_HANDS_FREE => {
+                        if st.status == AppStatus::Transcribing && pending == 0 {
+                            st.status = AppStatus::Idle;
+                        }
+                        disarm_hands_free(st);
+                    }
+                    STATUS_SHOW_VOICE_COMMANDS => {
+                        if st.status == AppStatus::Transcribing && pending == 0 {
+                            st.status = AppStatus::Idle;
+                        }
+                        update_tray_icon(st);
+                        position_and_show_pill(st);
+                        open_help_window(st);
+                    }
+                    STATUS_ERROR => {
+                        st.last_info = format!("Error: {text}");
+                        if st.status != AppStatus::Recording {
+                            let next = if pending > 0 {
+                                AppStatus::Transcribing
+                            } else {
+                                AppStatus::Idle
+                            };
+                            set_status(st, next);
+                        }
+                    }
+                    _ => {
+                        if !text.is_empty() {
+                            st.last_info = text;
+                        }
+                        if st.status != AppStatus::Recording {
+                            let next = if pending > 0 {
+                                AppStatus::Transcribing
+                            } else {
+                                AppStatus::Idle
+                            };
+                            set_status(st, next);
+                        }
+                    }
                 }
-                set_status(st, AppStatus::Idle);
             });
             0
         }
@@ -1004,6 +1569,23 @@ unsafe extern "system" fn main_wnd_proc(
                 let mut changed = false;
                 match id {
                     IDM_SETTINGS => open_settings_dialog(st),
+                    IDM_HANDS_FREE => {
+                        if st.hands_free.is_some() {
+                            disarm_hands_free(st);
+                        } else {
+                            arm_hands_free(st);
+                        }
+                    }
+                    IDM_AUTO_PAUSE => {
+                        st.config.auto_pause_media = !st.config.auto_pause_media;
+                        sync_hf_runtime_cfg(st);
+                        changed = true;
+                    }
+                    IDM_DEBUG_LOG => {
+                        st.config.debug_log = !st.config.debug_log;
+                        st.debug_logger.set_enabled(st.config.debug_log);
+                        changed = true;
+                    }
                     IDM_TALK_HOLD => {
                         st.config.talk_mode = TalkMode::Hold;
                         changed = true;
@@ -1028,6 +1610,7 @@ unsafe extern "system" fn main_wnd_proc(
                         st.config.smart_format = !st.config.smart_format;
                         changed = true;
                     }
+                    IDM_VOICE_COMMANDS => open_help_window(st),
                     IDM_EXIT => unsafe {
                         DestroyWindow(hwnd);
                     },
@@ -1042,6 +1625,7 @@ unsafe extern "system" fn main_wnd_proc(
                     _ => {}
                 }
                 if changed {
+                    sync_hf_runtime_cfg(st);
                     let _ = st.config.save();
                     update_tray_icon(st);
                 }
@@ -1050,7 +1634,10 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_DESTROY => {
             with_state(|st| {
+                // Zero notify_hwnd first so background threads stop posting to this destroyed HWND.
+                st.notify_hwnd.store(0, Ordering::Release);
                 st.recorder.take();
+                disarm_hands_free(st);
                 let _ = st.worker_tx.send(EngineCmd::Shutdown);
                 remove_tray_icon(st);
                 if !st.dot_hwnd.is_null() {
@@ -1064,9 +1651,17 @@ unsafe extern "system" fn main_wnd_proc(
                         DestroyWindow(st.settings_hwnd);
                     }
                 }
+                if !st.help_hwnd.is_null() {
+                    unsafe {
+                        DestroyWindow(st.help_hwnd);
+                    }
+                }
                 unsafe {
                     if !st.icon_idle.is_null() {
                         DestroyIcon(st.icon_idle);
+                    }
+                    if !st.icon_armed.is_null() {
+                        DestroyIcon(st.icon_armed);
                     }
                     if !st.icon_rec.is_null() {
                         DestroyIcon(st.icon_rec);
@@ -1079,6 +1674,12 @@ unsafe extern "system" fn main_wnd_proc(
                     }
                     if !st.pill_font.is_null() {
                         DeleteObject(st.pill_font as HGDIOBJ);
+                    }
+                    if !st.dark_bg_brush.is_null() {
+                        DeleteObject(st.dark_bg_brush as HGDIOBJ);
+                    }
+                    if !st.dark_ctrl_brush.is_null() {
+                        DeleteObject(st.dark_ctrl_brush as HGDIOBJ);
                     }
                 }
             });
@@ -1103,8 +1704,16 @@ unsafe extern "system" fn dot_wnd_proc(
             if wparam == TIMER_ANIM_ID {
                 with_state(|st| {
                     st.anim_tick = st.anim_tick.wrapping_add(1);
-                    if st.status == AppStatus::Recording {
-                        let raw = st.recorder.as_ref().map_or(0.0, |r| r.level());
+                    if st.status == AppStatus::Recording
+                        || (st.status == AppStatus::Idle && st.hands_free.is_some() && st.hf_speaking)
+                    {
+                        let raw = if st.manual_from_hf {
+                            st.hands_free.as_ref().map_or(0.0, |h| h.level())
+                        } else if let Some(r) = &st.recorder {
+                            r.level()
+                        } else {
+                            st.hands_free.as_ref().map_or(0.0, |h| h.level())
+                        };
                         // Shift rolling history so bars ripple naturally when speaking and drop flat in silence.
                         let weights = [0.72f32, 1.0, 0.88, 0.68];
                         let prev = st.bar_levels;
@@ -1124,7 +1733,11 @@ unsafe extern "system" fn dot_wnd_proc(
                             } else {
                                 cur * 0.76 + target * 0.24 // smooth decay to flat
                             };
-                            st.bar_levels[i] = if next < 0.015 { 0.0 } else { next };
+                            st.bar_levels[i] = if !next.is_finite() || next < 0.015 {
+                                0.0
+                            } else {
+                                next
+                            };
                         }
                     }
                 });
@@ -1161,110 +1774,154 @@ unsafe extern "system" fn dot_wnd_proc(
             DeleteObject(bg_brush as HGDIOBJ);
             DeleteObject(border_pen as HGDIOBJ);
 
-            let (status, tick, bar_levels, pill_font) = with_state(|st| {
-                (st.status, st.anim_tick, st.bar_levels, st.pill_font)
+            let (status, hf_armed, hf_speaking, tick, bar_levels, pill_font) = with_state(|st| {
+                (
+                    st.status,
+                    st.hands_free.is_some(),
+                    st.hf_speaking,
+                    st.anim_tick,
+                    st.bar_levels,
+                    st.pill_font,
+                )
             })
-            .unwrap_or((AppStatus::Idle, 0, [0.0; 4], ptr::null_mut()));
+            .unwrap_or((AppStatus::Idle, false, false, 0, [0.0; 4], ptr::null_mut()));
 
-            match status {
-                AppStatus::Recording => {
-                    // Live microphone-reactive waveform bars (flat & muted when silent, bright crimson on voice)
-                    for i in 0..4 {
-                        let lvl = bar_levels[i];
-                        let color = if lvl < 0.04 {
-                            rgb(0x6B, 0x3A, 0x42)
-                        } else {
-                            rgb(0xFF, 0x4D, 0x5A)
-                        };
-                        let bar_brush = CreateSolidBrush(color);
-                        let no_pen = CreatePen(PS_SOLID, 1, color);
-                        let ob = SelectObject(mem_dc, bar_brush as HGDIOBJ);
-                        let op = SelectObject(mem_dc, no_pen as HGDIOBJ);
-                        let bh = 3 + (lvl * 15.0).round() as i32;
-                        let bx = 18 + i as i32 * 6;
-                        let by = (PILL_H - bh) / 2;
-                        RoundRect(mem_dc, bx, by, bx + 3, by + bh, 3, 3);
-                        SelectObject(mem_dc, ob);
-                        SelectObject(mem_dc, op);
-                        DeleteObject(bar_brush as HGDIOBJ);
-                        DeleteObject(no_pen as HGDIOBJ);
-                    }
+            let show_listening =
+                status == AppStatus::Recording || (status == AppStatus::Idle && hf_armed && hf_speaking);
 
-                    SetBkMode(mem_dc, TRANSPARENT as i32);
-                    SetTextColor(mem_dc, rgb(0xF3, 0xF4, 0xF6));
-                    let old_font = if !pill_font.is_null() {
-                        SelectObject(mem_dc, pill_font as HGDIOBJ)
+            if show_listening {
+                // Live microphone-reactive waveform bars (flat & muted when silent, bright crimson on voice)
+                for i in 0..4 {
+                    let lvl = bar_levels[i];
+                    let color = if lvl < 0.04 {
+                        rgb(0x6B, 0x3A, 0x42)
                     } else {
-                        ptr::null_mut()
+                        rgb(0xFF, 0x4D, 0x5A)
                     };
-                    let mut text_rc = RECT {
-                        left: 48,
-                        top: 0,
-                        right: PILL_W - 12,
-                        bottom: PILL_H,
-                    };
-                    let mut label = wide("Listening...");
-                    DrawTextW(
-                        mem_dc,
-                        label.as_mut_ptr(),
-                        -1,
-                        &mut text_rc,
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-                    );
-                    if !old_font.is_null() {
-                        SelectObject(mem_dc, old_font);
-                    }
+                    let bar_brush = CreateSolidBrush(color);
+                    let no_pen = CreatePen(PS_SOLID, 1, color);
+                    let ob = SelectObject(mem_dc, bar_brush as HGDIOBJ);
+                    let op = SelectObject(mem_dc, no_pen as HGDIOBJ);
+                    let bh = 3 + (lvl * 15.0).round() as i32;
+                    let bx = 18 + i as i32 * 6;
+                    let by = (PILL_H - bh) / 2;
+                    RoundRect(mem_dc, bx, by, bx + 3, by + bh, 3, 3);
+                    SelectObject(mem_dc, ob);
+                    SelectObject(mem_dc, op);
+                    DeleteObject(bar_brush as HGDIOBJ);
+                    DeleteObject(no_pen as HGDIOBJ);
                 }
-                AppStatus::Transcribing => {
-                    // Pulsing amber progress dots
-                    let active = (tick / 3) % 3;
-                    for i in 0..3 {
-                        let is_lit = i == active;
-                        let color = if is_lit {
-                            rgb(0xFF, 0xB8, 0x4D)
-                        } else {
-                            rgb(0x6B, 0x56, 0x35)
-                        };
-                        let brush = CreateSolidBrush(color);
-                        let pen = CreatePen(PS_SOLID, 1, color);
-                        let ob = SelectObject(mem_dc, brush as HGDIOBJ);
-                        let op = SelectObject(mem_dc, pen as HGDIOBJ);
-                        let dx = 16 + i as i32 * 8;
-                        let cy = PILL_H / 2;
-                        let r = if is_lit { 3 } else { 2 };
-                        Ellipse(mem_dc, dx - r, cy - r, dx + r, cy + r);
-                        SelectObject(mem_dc, ob);
-                        SelectObject(mem_dc, op);
-                        DeleteObject(brush as HGDIOBJ);
-                        DeleteObject(pen as HGDIOBJ);
-                    }
 
-                    SetBkMode(mem_dc, TRANSPARENT as i32);
-                    SetTextColor(mem_dc, rgb(0xF3, 0xF4, 0xF6));
-                    let old_font = if !pill_font.is_null() {
-                        SelectObject(mem_dc, pill_font as HGDIOBJ)
-                    } else {
-                        ptr::null_mut()
-                    };
-                    let mut text_rc = RECT {
-                        left: 44,
-                        top: 0,
-                        right: PILL_W - 10,
-                        bottom: PILL_H,
-                    };
-                    let mut label = wide("Transcribing...");
-                    DrawTextW(
-                        mem_dc,
-                        label.as_mut_ptr(),
-                        -1,
-                        &mut text_rc,
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-                    );
-                    if !old_font.is_null() {
-                        SelectObject(mem_dc, old_font);
-                    }
+                SetBkMode(mem_dc, TRANSPARENT as i32);
+                SetTextColor(mem_dc, rgb(0xF3, 0xF4, 0xF6));
+                let old_font = if !pill_font.is_null() {
+                    SelectObject(mem_dc, pill_font as HGDIOBJ)
+                } else {
+                    ptr::null_mut()
+                };
+                let mut text_rc = RECT {
+                    left: 48,
+                    top: 0,
+                    right: PILL_W - 12,
+                    bottom: PILL_H,
+                };
+                let mut label = wide("Listening...");
+                DrawTextW(
+                    mem_dc,
+                    label.as_mut_ptr(),
+                    -1,
+                    &mut text_rc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
+                if !old_font.is_null() {
+                    SelectObject(mem_dc, old_font);
                 }
-                AppStatus::Idle => {}
+            } else if status == AppStatus::Transcribing {
+                // Pulsing amber progress dots
+                let active = (tick / 3) % 3;
+                for i in 0..3 {
+                    let is_lit = i == active;
+                    let color = if is_lit {
+                        rgb(0xFF, 0xB8, 0x4D)
+                    } else {
+                        rgb(0x6B, 0x56, 0x35)
+                    };
+                    let brush = CreateSolidBrush(color);
+                    let pen = CreatePen(PS_SOLID, 1, color);
+                    let ob = SelectObject(mem_dc, brush as HGDIOBJ);
+                    let op = SelectObject(mem_dc, pen as HGDIOBJ);
+                    let dx = 16 + i as i32 * 8;
+                    let cy = PILL_H / 2;
+                    let r = if is_lit { 3 } else { 2 };
+                    Ellipse(mem_dc, dx - r, cy - r, dx + r, cy + r);
+                    SelectObject(mem_dc, ob);
+                    SelectObject(mem_dc, op);
+                    DeleteObject(brush as HGDIOBJ);
+                    DeleteObject(pen as HGDIOBJ);
+                }
+
+                SetBkMode(mem_dc, TRANSPARENT as i32);
+                SetTextColor(mem_dc, rgb(0xF3, 0xF4, 0xF6));
+                let old_font = if !pill_font.is_null() {
+                    SelectObject(mem_dc, pill_font as HGDIOBJ)
+                } else {
+                    ptr::null_mut()
+                };
+                let mut text_rc = RECT {
+                    left: 44,
+                    top: 0,
+                    right: PILL_W - 10,
+                    bottom: PILL_H,
+                };
+                let mut label = wide("Transcribing...");
+                DrawTextW(
+                    mem_dc,
+                    label.as_mut_ptr(),
+                    -1,
+                    &mut text_rc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
+                if !old_font.is_null() {
+                    SelectObject(mem_dc, old_font);
+                }
+            } else if hf_armed {
+                // Calm emerald dot when Hands-Free is armed and waiting for speech.
+                let color = rgb(0x3D, 0xD5, 0xB8);
+                let brush = CreateSolidBrush(color);
+                let pen = CreatePen(PS_SOLID, 1, color);
+                let ob = SelectObject(mem_dc, brush as HGDIOBJ);
+                let op = SelectObject(mem_dc, pen as HGDIOBJ);
+                let cy = PILL_H / 2;
+                Ellipse(mem_dc, 20, cy - 4, 28, cy + 4);
+                SelectObject(mem_dc, ob);
+                SelectObject(mem_dc, op);
+                DeleteObject(brush as HGDIOBJ);
+                DeleteObject(pen as HGDIOBJ);
+
+                SetBkMode(mem_dc, TRANSPARENT as i32);
+                SetTextColor(mem_dc, rgb(0xD8, 0xF5, 0xEE));
+                let old_font = if !pill_font.is_null() {
+                    SelectObject(mem_dc, pill_font as HGDIOBJ)
+                } else {
+                    ptr::null_mut()
+                };
+                let mut text_rc = RECT {
+                    left: 40,
+                    top: 0,
+                    right: PILL_W - 10,
+                    bottom: PILL_H,
+                };
+                let mut label = wide("Hands-Free");
+                DrawTextW(
+                    mem_dc,
+                    label.as_mut_ptr(),
+                    -1,
+                    &mut text_rc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
+                if !old_font.is_null() {
+                    SelectObject(mem_dc, old_font);
+                }
             }
 
             BitBlt(hdc, 0, 0, PILL_W, PILL_H, mem_dc, 0, 0, SRCCOPY);
@@ -1287,6 +1944,46 @@ unsafe extern "system" fn settings_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_CREATE => 0,
+        WM_ERASEBKGND => {
+            if let Some(brush) =
+                with_state(|st| st.settings_dark.then_some(st.dark_bg_brush)).flatten()
+            {
+                let hdc = wparam as HDC;
+                let mut rc: RECT = unsafe { zeroed() };
+                unsafe {
+                    GetClientRect(hwnd, &mut rc);
+                    FillRect(hdc, &rc, brush);
+                }
+                return 1;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            if let Some((dark, bg)) = with_state(|st| (st.settings_dark, st.dark_bg_brush))
+                && dark
+            {
+                let hdc = wparam as HDC;
+                unsafe {
+                    SetTextColor(hdc, DARK_TEXT_COLOR);
+                    SetBkColor(hdc, DARK_BG_COLOR);
+                }
+                return bg as LRESULT;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            if let Some((dark, brush)) = with_state(|st| (st.settings_dark, st.dark_ctrl_brush))
+                && dark
+            {
+                let hdc = wparam as HDC;
+                unsafe {
+                    SetTextColor(hdc, DARK_TEXT_COLOR);
+                    SetBkColor(hdc, DARK_CTRL_COLOR);
+                }
+                return brush as LRESULT;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_COMMAND => {
             let id = (wparam & 0xFFFF) as isize;
             match id {
@@ -1360,6 +2057,30 @@ unsafe extern "system" fn settings_wnd_proc(
                                 0,
                             ) == BST_CHECKED as isize
                         };
+                        let auto_pause_checked = unsafe {
+                            let cb = windows_sys::Win32::UI::WindowsAndMessaging::GetDlgItem(
+                                hwnd,
+                                IDC_AUTO_PAUSE as i32,
+                            );
+                            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+                                cb,
+                                BM_GETCHECK,
+                                0,
+                                0,
+                            ) == BST_CHECKED as isize
+                        };
+                        let debug_log_checked = unsafe {
+                            let cb = windows_sys::Win32::UI::WindowsAndMessaging::GetDlgItem(
+                                hwnd,
+                                IDC_DEBUG_LOG as i32,
+                            );
+                            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+                                cb,
+                                BM_GETCHECK,
+                                0,
+                                0,
+                            ) == BST_CHECKED as isize
+                        };
 
                         let prev_lang = st.config.lang_mode.clone();
                         st.config.hotkey_vk = st.pending_vk;
@@ -1369,6 +2090,10 @@ unsafe extern "system" fn settings_wnd_proc(
                         }
                         st.config.output_mode = OutputMode::from_index(out_idx);
                         st.config.smart_format = smart_checked;
+                        st.config.auto_pause_media = auto_pause_checked;
+                        st.config.debug_log = debug_log_checked;
+                        st.debug_logger.set_enabled(debug_log_checked);
+                        sync_hf_runtime_cfg(st);
                         st.capturing_key = false;
 
                         HotkeyHook::set_hotkey(st.config.hotkey_vk);

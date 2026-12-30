@@ -99,7 +99,7 @@ impl Recorder {
 /// Maps mono RMS amplitude through a gentle noise gate and perceptual curve to `[0.0, 1.0]`.
 pub(crate) fn compute_level(rms: f32) -> f32 {
     const NOISE_GATE: f32 = 0.004;
-    if rms < NOISE_GATE {
+    if !rms.is_finite() || rms < NOISE_GATE {
         0.0
     } else {
         ((rms - NOISE_GATE) * 16.0).sqrt().clamp(0.0, 1.0)

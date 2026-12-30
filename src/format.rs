@@ -15,7 +15,7 @@ pub fn format_text(input: &str) -> String {
     let cleaned = cleanup_fillers_and_stutters(trimmed);
     let applied = apply_voice_commands(&cleaned);
     let cased = polish_spacing_and_casing(&applied);
-    cased.trim().to_string()
+    cased.trim_matches([' ', '\t', '\r']).to_string()
 }
 
 fn is_word_char(c: char) -> bool {
@@ -77,6 +77,16 @@ fn parse_number_word(w: &str) -> Option<u32> {
         "eight" => Some(8),
         "nine" => Some(9),
         "ten" => Some(10),
+        "eleven" => Some(11),
+        "twelve" => Some(12),
+        "thirteen" => Some(13),
+        "fourteen" => Some(14),
+        "fifteen" => Some(15),
+        "sixteen" => Some(16),
+        "seventeen" => Some(17),
+        "eighteen" => Some(18),
+        "nineteen" => Some(19),
+        "twenty" => Some(20),
         other => other.parse::<u32>().ok().filter(|&n| (1..=99).contains(&n)),
     }
 }
@@ -118,9 +128,10 @@ fn match_phrase<'a>(s: &'a str, phrase: &str) -> Option<usize> {
     Some(consumed)
 }
 
-/// Matches numbered list commands like "number one", "item 2", "point three".
+/// Matches numbered list commands like "number one", "number, one", "number-1",
+/// "item 2", "point three", "no. 1", "#1".
 fn match_numbered_item(s: &str) -> Option<(u32, usize)> {
-    for prefix in ["number ", "item ", "point "] {
+    for prefix in ["number", "item", "point", "no.", "no", "#"] {
         if s.len() <= prefix.len() {
             continue;
         }
@@ -130,7 +141,37 @@ fn match_numbered_item(s: &str) -> Option<(u32, usize)> {
         if !head.eq_ignore_ascii_case(prefix) {
             continue;
         }
-        let rest = &s[prefix.len()..];
+        // Require a separator after the prefix (space, comma, colon, hyphen, etc.).
+        let after_prefix = &s[prefix.len()..];
+        let mut sep_len = 0usize;
+        if prefix == "#" {
+            for ch in after_prefix.chars() {
+                if ch == ' ' || ch == '\t' {
+                    sep_len += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        } else {
+            let Some(first_sep) = after_prefix.chars().next() else {
+                continue;
+            };
+            if is_word_char(first_sep) {
+                continue;
+            }
+            for ch in after_prefix.chars() {
+                if matches!(ch, ' ' | '\t' | ',' | '.' | ':' | ';' | '-') {
+                    sep_len += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if sep_len == 0 {
+                continue;
+            }
+        }
+
+        let rest = &after_prefix[sep_len..];
         let word_end = rest
             .find(|c: char| !c.is_alphanumeric())
             .unwrap_or(rest.len());
@@ -142,13 +183,15 @@ fn match_numbered_item(s: &str) -> Option<(u32, usize)> {
             continue;
         };
 
-        let mut consumed = prefix.len() + word_end;
+        let mut consumed = prefix.len() + sep_len + word_end;
         let mut after = &s[consumed..];
-        if let Some(ch) = after.chars().next()
-            && matches!(ch, ',' | '.' | ':' | ';')
-        {
-            consumed += ch.len_utf8();
-            after = &s[consumed..];
+        while let Some(ch) = after.chars().next() {
+            if matches!(ch, ',' | '.' | ':' | ';') {
+                consumed += ch.len_utf8();
+                after = &s[consumed..];
+            } else {
+                break;
+            }
         }
         while let Some(ch) = after.chars().next() {
             if ch == ' ' || ch == '\t' {
@@ -208,9 +251,12 @@ fn apply_voice_commands(input: &str) -> String {
                 i += len;
                 continue;
             }
-            if let Some(len) = match_phrase(rest, "new paragraph") {
+            if let Some(len) = match_phrase(rest, "new paragraph")
+                .or_else(|| match_phrase(rest, "newparagraph"))
+                .or_else(|| match_phrase(rest, "paragraph break"))
+            {
                 trim_trailing_separator_for_break(&mut out);
-                if !out.is_empty() && !out.ends_with("\n\n") {
+                if !out.ends_with("\n\n") {
                     if out.ends_with('\n') {
                         out.push('\n');
                     } else {
@@ -221,15 +267,23 @@ fn apply_voice_commands(input: &str) -> String {
                 i += len;
                 continue;
             }
-            if let Some(len) = match_phrase(rest, "new line") {
+            if let Some(len) = match_phrase(rest, "new line")
+                .or_else(|| match_phrase(rest, "newline"))
+                .or_else(|| match_phrase(rest, "new-line"))
+                .or_else(|| match_phrase(rest, "next line"))
+                .or_else(|| match_phrase(rest, "line break"))
+                .or_else(|| match_phrase(rest, "linebreak"))
+            {
                 trim_trailing_separator_for_break(&mut out);
-                if !out.is_empty() && !out.ends_with('\n') {
+                if !out.ends_with('\n') {
                     out.push('\n');
                 }
                 i += len;
                 continue;
             }
             if let Some(len) = match_phrase(rest, "bullet point")
+                .or_else(|| match_phrase(rest, "bulletpoint"))
+                .or_else(|| match_phrase(rest, "bullet-point"))
                 .or_else(|| match_phrase(rest, "new bullet"))
             {
                 trim_trailing_separator_for_break(&mut out);
@@ -441,6 +495,21 @@ mod tests {
         let raw = "Number one, buy milk. Next item, call mom. Next item, send email.";
         let expected = "1. Buy milk.\n2. Call mom.\n3. Send email.";
         assert_eq!(format_text(raw), expected);
+
+        let raw_q = "Number one, what is happening? Number two, it's all good.";
+        assert_eq!(format_text(raw_q), "1. What is happening?\n2. It's all good.");
+
+        let raw_comma = "Number, one. What is happening? Number-two, it's all good.";
+        assert_eq!(format_text(raw_comma), "1. What is happening?\n2. It's all good.");
+
+        let raw_abbr = "No. 1, what is happening? No. 2, it's all good.";
+        assert_eq!(format_text(raw_abbr), "1. What is happening?\n2. It's all good.");
+
+        let raw_hash = "#1 what is happening? #2 it's all good.";
+        assert_eq!(format_text(raw_hash), "1. What is happening?\n2. It's all good.");
+
+        assert_eq!(format_text("Number. One, hello"), "1. Hello");
+        assert_eq!(format_text("Number two... yes"), "2. Yes");
     }
 
     #[test]
@@ -474,6 +543,19 @@ mod tests {
             format_text("Are you ready question mark"),
             "Are you ready?"
         );
+    }
+
+    #[test]
+    fn supports_standalone_new_line_and_new_paragraph() {
+        assert_eq!(format_text("new line"), "\n");
+        assert_eq!(format_text("New line."), "\n");
+        assert_eq!(format_text("new paragraph"), "\n\n");
+        assert_eq!(format_text("New paragraph."), "\n\n");
+        assert_eq!(format_text("new line hello"), "\nHello");
+        assert_eq!(format_text("next line, hello world."), "\nHello world.");
+        assert_eq!(format_text("line break, hello world."), "\nHello world.");
+        assert_eq!(format_text("new paragraph starting fresh"), "\n\nStarting fresh");
+        assert_eq!(format_text("paragraph break starting fresh"), "\n\nStarting fresh");
     }
 
     #[test]

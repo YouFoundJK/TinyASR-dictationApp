@@ -51,6 +51,36 @@ lang_mode=auto
 lid_langs=en,de,fr
 ```
 
+## Smart Formatting Voice Commands
+
+When **Smart Formatting** is enabled (default: on — toggle from the tray menu or **Settings...**, or press **Voice Commands...** in the tray menu for a quick cheat sheet), a zero-RAM pure-Rust post-processor handles chainable spoken formatting cues in one breath:
+
+| Category | Say | Output |
+| :--- | :--- | :--- |
+| **Bullets** | `bullet point`, `new bullet` | `\n- ` |
+| **Numbered lists** | `item one` / `one,` *(most reliable at start)*, `number one`..`twenty`, `next item`, `no. 1`, `#1` | `\n1. `, `\n2. `, `\n3. ` |
+| **Auto-increment** | `next item`, `next point`, `next number` | `\n<next>. ` |
+| **Checklists** | `todo`, `to do`, `to-do`, `checkbox` | `\n- [ ] ` |
+| **Line breaks** | `new line`, `next line`, `line break` / `new paragraph`, `paragraph break` | `\n` / `\n\n` |
+| **Punctuation** | `question mark`, `exclamation mark`, `colon`, `semicolon`, `ellipsis` / `dot dot dot` | `?`, `!`, `:`, `;`, `...` |
+| **Quotes & parens** | `open quote` / `close quote`, `open paren` / `close paren` | `"..."`, `(...)` |
+| **Correction** | `scratch that` | Removes the previous phrase back to the last sentence/line break |
+| **Cleanup** | Automatic | Strips standalone fillers (`um`, `uh`, `erm`, `hmm`), collapses stutters (`the the` → `the`), auto-capitalizes after breaks/markers |
+
+> Common everyday words like **`task`** are intentionally excluded to avoid false triggers.
+
+## Hands-Free Mode & Debug Logging
+
+Hands-Free Mode runs **independently** of your regular Hold/Toggle hotkey — when disarmed (default), the microphone stays closed at **0% idle CPU**.
+
+- **Arming:** Toggle **Hands-Free Mode** in the tray menu, **or** hold/tap your hotkey and say **`wake up listener`**.
+- **Disarming:** Toggle it off in the tray menu, **or** say **`stop listening`** / **`go to sleep`** as a standalone phrase.
+- **Speaker protection:**
+  - **Auto-Pause Media (Hands-Free)** pauses active speaker playback when arming (and resumes it on disarm if TinyASR paused it).
+  - A passive **WASAPI loopback gate** automatically suppresses VAD while audio is coming out of your speakers.
+- **Manual override:** Pressing your regular Hold/Toggle hotkey while Hands-Free is armed cleanly reuses the already-open microphone stream (with a 320 ms pre-roll buffer so the first syllable isn't clipped).
+- **Opt-in Debug Logging (`debug_log=false` by default):** Toggle **Debug Logging (`tinyasr-debug.log`)** in the tray menu or **Settings...** to record numeric metrics only (`mic_rms`, `spk_rms`, `vad_prob`, durations, inference time, character count) — **never** raw audio or transcript text. Auto-rotates at 5 MiB.
+
 ## Benchmarks & Resource Footprint
 
 Measured with `cargo test --release -- --nocapture` (`verify_models_swap_and_ram`) on Windows x64 using a 1-second (`16,000` sample) 16 kHz silent audio clip across 3 separate model packs to verify single-model swapping:

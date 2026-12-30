@@ -100,6 +100,8 @@ pub struct Config {
     pub lid_langs: Vec<String>,
     pub output_mode: OutputMode,
     pub smart_format: bool,
+    pub auto_pause_media: bool,
+    pub debug_log: bool,
     pub threads: usize,
 }
 
@@ -115,6 +117,8 @@ impl Default for Config {
             lid_langs: Vec::new(),
             output_mode: OutputMode::AutoPaste,
             smart_format: true,
+            auto_pause_media: true,
+            debug_log: false,
             threads,
         }
     }
@@ -168,10 +172,19 @@ impl Config {
                     }
                     "output_mode" => cfg.output_mode = OutputMode::from_str(v),
                     "smart_format" => {
-                        cfg.smart_format = matches!(
-                            v.to_ascii_lowercase().as_str(),
-                            "true" | "1" | "yes" | "on"
-                        );
+                        if let Some(b) = parse_bool(v) {
+                            cfg.smart_format = b;
+                        }
+                    }
+                    "auto_pause_media" => {
+                        if let Some(b) = parse_bool(v) {
+                            cfg.auto_pause_media = b;
+                        }
+                    }
+                    "debug_log" => {
+                        if let Some(b) = parse_bool(v) {
+                            cfg.debug_log = b;
+                        }
                     }
                     "threads" => {
                         if let Ok(t) = v.parse::<usize>() {
@@ -200,15 +213,33 @@ impl Config {
              {lid_line}\
              output_mode={}\n\
              smart_format={}\n\
+             auto_pause_media={}\n\
+             debug_log={}\n\
              threads={}\n",
             self.hotkey_vk,
             self.talk_mode.as_str(),
             self.lang_mode,
             self.output_mode.as_str(),
             self.smart_format,
+            self.auto_pause_media,
+            self.debug_log,
             self.threads,
         );
-        fs::write(&path, text).map_err(|e| format!("Failed to save {}: {e}", path.display()))
+        let tmp_path = path.with_extension("cfg.tmp");
+        fs::write(&tmp_path, text)
+            .map_err(|e| format!("Failed to write {}: {e}", tmp_path.display()))?;
+        fs::rename(&tmp_path, &path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("Failed to replace {}: {e}", path.display())
+        })
+    }
+}
+
+fn parse_bool(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
     }
 }
 
@@ -501,6 +532,9 @@ mod tests {
 
     #[test]
     fn default_lang_mode_is_auto() {
-        assert_eq!(Config::default().lang_mode, "auto");
+        let cfg = Config::default();
+        assert_eq!(cfg.lang_mode, "auto");
+        assert!(cfg.auto_pause_media);
+        assert!(!cfg.debug_log);
     }
 }

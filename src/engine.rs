@@ -1,23 +1,92 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
+use std::time::Instant;
 
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::config::{DiscoveredPack, OutputMode, discover_model_packs};
+use crate::debug_log::DebugLogger;
 use crate::output;
 
 pub const WM_APP_STATUS: u32 = WM_APP + 12;
+pub const WM_APP_HF_STATE: u32 = WM_APP + 13;
 
-/// `wparam` codes for `WM_APP_STATUS`.
+/// `wparam` codes for `WM_APP_STATUS` (all carry a heap `*mut String` in `lparam`).
 pub const STATUS_DONE: usize = 0;
 pub const STATUS_ERROR: usize = 1;
+pub const STATUS_ARM_HANDS_FREE: usize = 2;
+pub const STATUS_DISARM_HANDS_FREE: usize = 3;
+pub const STATUS_SHOW_VOICE_COMMANDS: usize = 4;
+
+/// `wparam` codes for `WM_APP_HF_STATE` (carry integer flags in `lparam`, never pointers).
+pub const HF_STATE_SPEECH_START: usize = 1;
+pub const HF_STATE_SPEECH_END: usize = 2;
 
 const MIN_AUDIO_SAMPLES: usize = 2_400; // 150ms at 16 kHz
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TranscribeSource {
+    Manual,
+    HandsFree,
+}
+
+impl TranscribeSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TranscribeSource::Manual => "manual",
+            TranscribeSource::HandsFree => "handsfree",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlCmd {
+    WakeUpListener,
+    Sleep,
+    ShowVoiceCommands,
+}
+
+/// Detects standalone voice control commands before formatting or typing.
+/// Only matches when the entire normalized utterance is the exact command phrase.
+pub fn detect_control_command(raw_text: &str) -> Option<ControlCmd> {
+    let mut norm = String::with_capacity(raw_text.len());
+    let mut prev_space = true;
+    for ch in raw_text.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                norm.push(lc);
+            }
+            prev_space = false;
+        } else if !prev_space {
+            norm.push(' ');
+            prev_space = true;
+        }
+    }
+    let norm = norm.trim_end();
+    match norm {
+        "wake up listener" => Some(ControlCmd::WakeUpListener),
+        "stop listening" | "go to sleep" => Some(ControlCmd::Sleep),
+        "show voice commands" | "voice commands help" => Some(ControlCmd::ShowVoiceCommands),
+        _ => None,
+    }
+}
+
+struct PendingJobGuard<'a> {
+    counter: Option<&'a AtomicUsize>,
+}
+
+impl Drop for PendingJobGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(c) = self.counter {
+            c.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
 
 pub struct ModelRegistry {
     packs: Vec<DiscoveredPack>,
@@ -91,7 +160,14 @@ pub enum EngineCmd {
         lid_langs: Vec<String>,
         output_mode: OutputMode,
         smart_format: bool,
+        source: TranscribeSource,
     },
+    CheckEou {
+        audio: Vec<f32>,
+        lang_mode: String,
+        reply: mpsc::Sender<Option<f32>>,
+    },
+    ResetSpacing,
     Preload(String),
     Shutdown,
 }
@@ -222,6 +298,31 @@ impl AsrEngine {
         Ok(())
     }
 
+    pub fn check_eou(&mut self, audio: &[f32], lang_mode: &str) -> Option<f32> {
+        if audio.len() < MIN_AUDIO_SAMPLES {
+            return None;
+        }
+        if self.loaded.is_none() {
+            let _ = self.preload_lang(lang_mode);
+        }
+        let (_, models) = self.loaded.as_ref()?;
+        let langs = models.langs();
+        let requested = lang_mode.trim().to_ascii_lowercase();
+        let target = if requested != "auto"
+            && let Some(code) = langs.iter().find(|c| {
+                c.eq_ignore_ascii_case(&requested)
+                    || c.split(['-', '_'])
+                        .next()
+                        .is_some_and(|b| b.eq_ignore_ascii_case(&requested))
+            })
+        {
+            *code
+        } else {
+            *langs.first()?
+        };
+        models.end_of_turn(audio, target)
+    }
+
     pub fn transcribe(
         &mut self,
         audio: &[f32],
@@ -242,7 +343,10 @@ impl AsrEngine {
         let models = self.ensure_pack_path(&asr_path)?;
         let mut tx = tinyasr::Transcription::new(models, &lang_code, tinyasr::DEFAULT_BEAM)
             .map_err(|e| format!("Failed to start transcription ({lang_code}): {e}"))?;
+        // 500 ms static trailing silence lets Zipformer2 flush short 1-2 word utterances and final syllables.
+        static TAIL_SILENCE: [f32; 8_000] = [0.0; 8_000];
         tx.push(audio);
+        tx.push(&TAIL_SILENCE);
         tx.finish();
 
         let mut out = String::new();
@@ -263,6 +367,8 @@ pub fn spawn_worker(
     models_dir: PathBuf,
     threads: usize,
     notify_hwnd: Arc<AtomicIsize>,
+    debug_logger: Arc<DebugLogger>,
+    pending_hf_jobs: Arc<AtomicUsize>,
 ) -> (Sender<EngineCmd>, thread::JoinHandle<()>) {
     let (tx, rx) = mpsc::channel::<EngineCmd>();
 
@@ -277,38 +383,154 @@ pub fn spawn_worker(
                 }
             };
 
+            let mut hf_needs_leading_space = false;
+
             while let Ok(cmd) = rx.recv() {
                 match cmd {
+                    EngineCmd::ResetSpacing => {
+                        hf_needs_leading_space = false;
+                    }
+                    EngineCmd::CheckEou {
+                        audio,
+                        lang_mode,
+                        reply,
+                    } => {
+                        let t0 = Instant::now();
+                        let prob = engine.check_eou(&audio, &lang_mode);
+                        let eou_ms = t0.elapsed().as_millis();
+                        match prob {
+                            Some(p) => debug_logger.log(
+                                "EOU_PROBE",
+                                &format!("prob={p:.3} eou_ms={eou_ms} dur_ms={}", (audio.len() * 1000) / 16_000),
+                            ),
+                            None => debug_logger.log(
+                                "EOU_PROBE",
+                                &format!("prob=none eou_ms={eou_ms} dur_ms={}", (audio.len() * 1000) / 16_000),
+                            ),
+                        }
+                        let _ = reply.send(prob);
+                    }
                     EngineCmd::Transcribe {
                         audio,
                         lang_mode,
                         lid_langs,
                         output_mode,
                         smart_format,
-                    } => match engine.transcribe(&audio, &lang_mode, &lid_langs) {
-                        Ok((raw_text, lang)) => {
-                            let text = if smart_format && !raw_text.is_empty() {
-                                crate::format::format_text(&raw_text)
-                            } else {
-                                raw_text
-                            };
-                            if !text.is_empty()
-                                && let Err(err) = output::deliver_text(&text, output_mode)
-                            {
-                                post_status(notify_hwnd.load(Ordering::Acquire), STATUS_ERROR, err);
-                                continue;
+                        source,
+                    } => {
+                        let _guard = PendingJobGuard {
+                            counter: (source == TranscribeSource::HandsFree)
+                                .then_some(pending_hf_jobs.as_ref()),
+                        };
+                        let t0 = Instant::now();
+                        match engine.transcribe(&audio, &lang_mode, &lid_langs) {
+                            Ok((raw_text, lang)) => {
+                                let infer_ms = t0.elapsed().as_millis();
+                                if let Some(cmd) = detect_control_command(&raw_text) {
+                                    match cmd {
+                                        ControlCmd::WakeUpListener => {
+                                            hf_needs_leading_space = false;
+                                            debug_logger.log(
+                                                "VOICE_CMD",
+                                                &format!(
+                                                    "cmd=wake_up_listener source={} infer_ms={infer_ms}",
+                                                    source.as_str()
+                                                ),
+                                            );
+                                            post_status(
+                                                notify_hwnd.load(Ordering::Acquire),
+                                                STATUS_ARM_HANDS_FREE,
+                                                String::new(),
+                                            );
+                                        }
+                                        ControlCmd::Sleep => {
+                                            hf_needs_leading_space = false;
+                                            debug_logger.log(
+                                                "VOICE_CMD",
+                                                &format!(
+                                                    "cmd=sleep source={} infer_ms={infer_ms}",
+                                                    source.as_str()
+                                                ),
+                                            );
+                                            post_status(
+                                                notify_hwnd.load(Ordering::Acquire),
+                                                STATUS_DISARM_HANDS_FREE,
+                                                String::new(),
+                                            );
+                                        }
+                                        ControlCmd::ShowVoiceCommands => {
+                                            debug_logger.log(
+                                                "VOICE_CMD",
+                                                &format!(
+                                                    "cmd=show_voice_commands source={} infer_ms={infer_ms}",
+                                                    source.as_str()
+                                                ),
+                                            );
+                                            post_status(
+                                                notify_hwnd.load(Ordering::Acquire),
+                                                STATUS_SHOW_VOICE_COMMANDS,
+                                                String::new(),
+                                            );
+                                        }
+                                    }
+                                    continue;
+                                }
+
+                                let text = if smart_format && !raw_text.is_empty() {
+                                    crate::format::format_text(&raw_text)
+                                } else {
+                                    raw_text
+                                };
+                                let chars = text.chars().count();
+                                let leading_space = source == TranscribeSource::HandsFree
+                                    && hf_needs_leading_space
+                                    && output_mode != OutputMode::Clipboard;
+                                if !text.is_empty()
+                                    && let Err(err) =
+                                        output::deliver_text_ex(&text, output_mode, leading_space)
+                                {
+                                    debug_logger.log(
+                                        "DELIVER_ERROR",
+                                        &format!("source={} mode={}", source.as_str(), output_mode.as_str()),
+                                    );
+                                    post_status(
+                                        notify_hwnd.load(Ordering::Acquire),
+                                        STATUS_ERROR,
+                                        err,
+                                    );
+                                    continue;
+                                }
+                                if !text.is_empty() && source == TranscribeSource::HandsFree {
+                                    if output_mode == OutputMode::Clipboard {
+                                        hf_needs_leading_space = false;
+                                    } else {
+                                        hf_needs_leading_space = !text.ends_with('\n');
+                                    }
+                                }
+                                debug_logger.log(
+                                    "TRANSCRIBE",
+                                    &format!(
+                                        "source={} lang={} infer_ms={infer_ms} chars={chars} leading_space={leading_space}",
+                                        source.as_str(),
+                                        if lang.is_empty() { "-" } else { &lang }
+                                    ),
+                                );
+                                let msg = if text.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("[{}] {}", lang.to_uppercase(), text)
+                                };
+                                post_status(notify_hwnd.load(Ordering::Acquire), STATUS_DONE, msg);
                             }
-                            let msg = if text.is_empty() {
-                                String::new()
-                            } else {
-                                format!("[{}] {}", lang.to_uppercase(), text)
-                            };
-                            post_status(notify_hwnd.load(Ordering::Acquire), STATUS_DONE, msg);
+                            Err(err) => {
+                                debug_logger.log(
+                                    "TRANSCRIBE_ERROR",
+                                    &format!("source={} infer_ms={}", source.as_str(), t0.elapsed().as_millis()),
+                                );
+                                post_status(notify_hwnd.load(Ordering::Acquire), STATUS_ERROR, err);
+                            }
                         }
-                        Err(err) => {
-                            post_status(notify_hwnd.load(Ordering::Acquire), STATUS_ERROR, err);
-                        }
-                    },
+                    }
                     EngineCmd::Preload(lang_mode) => {
                         if let Err(err) = engine.preload_lang(&lang_mode) {
                             post_status(notify_hwnd.load(Ordering::Acquire), STATUS_ERROR, err);
@@ -430,6 +652,46 @@ mod tests {
                 t.elapsed().as_secs_f64() * 1000.0
             );
         }
+    }
+
+    #[test]
+    fn detects_exact_voice_control_commands_only() {
+        assert_eq!(
+            detect_control_command("Wake up listener."),
+            Some(ControlCmd::WakeUpListener)
+        );
+        assert_eq!(
+            detect_control_command("  wake up, listener! "),
+            Some(ControlCmd::WakeUpListener)
+        );
+        assert_eq!(detect_control_command("Stop listening."), Some(ControlCmd::Sleep));
+        assert_eq!(detect_control_command("go to sleep!"), Some(ControlCmd::Sleep));
+        assert_eq!(
+            detect_control_command("Show voice commands."),
+            Some(ControlCmd::ShowVoiceCommands)
+        );
+        assert_eq!(
+            detect_control_command("voice commands help"),
+            Some(ControlCmd::ShowVoiceCommands)
+        );
+
+        // Must NOT trigger when embedded inside a sentence
+        assert_eq!(
+            detect_control_command("I need to go to sleep early tonight."),
+            None
+        );
+        assert_eq!(
+            detect_control_command("Please stop listening to that podcast."),
+            None
+        );
+        assert_eq!(
+            detect_control_command("Can you wake up listener later"),
+            None
+        );
+        assert_eq!(
+            detect_control_command("Please show voice commands later"),
+            None
+        );
     }
 
     #[test]
