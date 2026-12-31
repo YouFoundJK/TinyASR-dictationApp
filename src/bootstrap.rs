@@ -180,7 +180,7 @@ mod tests {
 
     #[test]
     fn decompress_gz_roundtrips() {
-        let tmp_dir = std::env::temp_dir().join("tinyasr_dictate_gz_test");
+        let tmp_dir = std::env::temp_dir().join("tinyjarvis_gz_test");
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(&tmp_dir).unwrap();
 

@@ -708,7 +708,7 @@ name = "tinyasr"
 version = "0.1.0"
 
 [[package]]
-name = "tinyasr-dictate"
+name = "tinyjarvis"
 version = "1.4.0"
 dependencies = [
  "cpal",

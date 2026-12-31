@@ -10,7 +10,7 @@ use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_ME
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024; // 5 MiB rotation cap
-const LOG_FILE_NAME: &str = "tinyasr-debug.log";
+const LOG_FILE_NAME: &str = "tinyjarvis-debug.log";
 
 struct LogState {
     writer: BufWriter<File>,
@@ -328,7 +328,7 @@ mod tests {
 
     fn temp_log_path(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
-            "tinyasr_debug_test_{}_{}.log",
+            "tinyjarvis_debug_test_{}_{}.log",
             std::process::id(),
             name
         ))

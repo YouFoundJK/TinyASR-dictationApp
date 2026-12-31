@@ -1,4 +1,4 @@
-//! Ephemeral zero-idle-RAM subcommand dispatcher for `tinyasr-dictate.exe`.
+//! Ephemeral zero-idle-RAM subcommand dispatcher for `tinyjarvis.exe`.
 //!
 //! Invoked via self-spawn **before** `CreateMutexW` so the short-lived child handles
 //! editable keyboard input (`TextInputFramework.dll`), WinRT scheduled alarms
@@ -76,8 +76,8 @@ const AUMIDS: [&str; 2] = [
     "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe",
 ];
 
-const PALETTE_CLASS: &str = "TinyAsrPaletteWnd";
-const PALETTE_MUTEX: &str = "Local\\TinyAsrPaletteMutex";
+const PALETTE_CLASS: &str = "TinyJarvisPaletteWnd";
+const PALETTE_MUTEX: &str = "Local\\TinyJarvisPaletteMutex";
 
 const PALETTE_W: i32 = 540;
 const PALETTE_H_COMPACT: i32 = 76;
@@ -530,7 +530,7 @@ fn run_palette_ui() {
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             cls.as_ptr(),
-            wide("TinyASR Command Bar").as_ptr(),
+            wide("TinyJarvis Command Bar").as_ptr(),
             WS_POPUP | WS_VISIBLE,
             x,
             y,

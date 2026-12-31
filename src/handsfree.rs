@@ -1132,7 +1132,7 @@ impl HandsFreeHandle {
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
 
         let join = thread::Builder::new()
-            .name("tinyasr-handsfree".to_string())
+            .name("tinyjarvis-handsfree".to_string())
             .spawn(move || {
                 let host = cpal::default_host();
                 let device = match host.default_input_device() {

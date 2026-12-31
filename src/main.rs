@@ -48,15 +48,15 @@ fn main() -> ExitCode {
         return code;
     }
 
-    let mutex_name = win_util::wide("Local\\TinyAsrDictateMutex");
+    let mutex_name = win_util::wide("Local\\TinyJarvisMutex");
     let mutex = unsafe { CreateMutexW(ptr::null(), 1, mutex_name.as_ptr()) };
     if mutex.is_null() {
         return ExitCode::FAILURE;
     }
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         show_msg(
-            "TinyASR Dictate",
-            "TinyASR Dictate is already running in the system tray.",
+            "TinyJarvis",
+            "TinyJarvis is already running in the system tray.",
             MB_ICONINFORMATION,
         );
         unsafe {
@@ -68,7 +68,7 @@ fn main() -> ExitCode {
     let models_dir = bootstrap::ensure_models_dir();
     if let Err(err) = bootstrap::bootstrap_models(&models_dir) {
         show_msg(
-            "TinyASR Dictate — Model Setup Failed",
+            "TinyJarvis — Model Setup Failed",
             &format!("{err}\n\nModels folder: {}", models_dir.display()),
             MB_ICONERROR,
         );
@@ -81,7 +81,7 @@ fn main() -> ExitCode {
     let registry = match engine::ModelRegistry::scan(&models_dir) {
         Ok(r) => r,
         Err(err) => {
-            show_msg("TinyASR Dictate", &err, MB_ICONERROR);
+            show_msg("TinyJarvis", &err, MB_ICONERROR);
             unsafe {
                 CloseHandle(mutex);
             }
@@ -129,7 +129,7 @@ fn main() -> ExitCode {
     ) {
         Ok(h) => h,
         Err(err) => {
-            show_msg("TinyASR Dictate", &err, MB_ICONERROR);
+            show_msg("TinyJarvis", &err, MB_ICONERROR);
             let _ = worker_tx.send(engine::EngineCmd::Shutdown);
             let _ = worker_handle.join();
             unsafe {
@@ -144,7 +144,7 @@ fn main() -> ExitCode {
     let hook = match hotkey::HotkeyHook::install(main_hwnd, cfg.hotkey_vk) {
         Ok(h) => h,
         Err(err) => {
-            show_msg("TinyASR Dictate", &err, MB_ICONERROR);
+            show_msg("TinyJarvis", &err, MB_ICONERROR);
             let _ = worker_tx.send(engine::EngineCmd::Shutdown);
             let _ = worker_handle.join();
             unsafe {

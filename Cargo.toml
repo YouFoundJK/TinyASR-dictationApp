@@ -1,9 +1,9 @@
 [package]
-name = "tinyasr-dictate"
+name = "tinyjarvis"
 version = "1.4.0"
 edition = "2024"
 license = "MIT"
-description = "Ultra-lightweight native Windows x64 offline dictation and voice command assistant powered by Telegram TinyASR"
+description = "Ultra-lightweight native Windows x64 offline voice assistant and dictation hub powered by Telegram TinyASR"
 
 [dependencies]
 tinyasr = { path = "vendor/tinyasr" }

@@ -259,7 +259,7 @@ enum ActiveSection {
 
 impl Config {
     pub fn config_path() -> PathBuf {
-        exe_sibling_path("tinyasr-dictate.cfg")
+        exe_sibling_path("tinyjarvis.cfg")
     }
 
     pub fn load() -> Self {
@@ -488,7 +488,7 @@ impl Config {
         };
 
         format!(
-            "# TinyASR Dictate configuration\n\
+            "# TinyJarvis configuration\n\
              hotkey_vk=0x{:02X}\n\
              talk_mode={}\n\
              lang_mode={}\n\
@@ -930,7 +930,7 @@ mod tests {
 
     #[test]
     fn example_config_template_parses_cleanly() {
-        let template = include_str!("../tinyasr-dictate.example.cfg");
+        let template = include_str!("../tinyjarvis.example.cfg");
         let cfg = Config::parse_str(template);
         assert_eq!(cfg.hotkey_vk, DEFAULT_HOTKEY_VK);
         assert_eq!(cfg.talk_mode, TalkMode::Hold);

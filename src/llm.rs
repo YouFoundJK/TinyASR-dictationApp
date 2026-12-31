@@ -1,7 +1,7 @@
 //! Zero-dependency, on-demand HTTP/1.1 client for local OpenAI-compatible LLM endpoints.
 //!
 //! Uses strictly bounded response buffers (512 KiB max) and short connect timeouts so a
-//! stopped or misbehaving server can never hang or bloat `tinyasr-dictate`.
+//! stopped or misbehaving server can never hang or bloat `tinyjarvis`.
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};

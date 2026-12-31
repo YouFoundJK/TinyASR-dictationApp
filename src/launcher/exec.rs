@@ -237,7 +237,7 @@ fn is_protected_process(stem_lower: &str) -> bool {
             | "searchhost"
             | "startmenuexperiencehost"
             | "ctfmon"
-            | "tinyasr-dictate"
+            | "tinyjarvis"
     )
 }
 
@@ -1010,7 +1010,7 @@ mod tests {
     fn protects_critical_windows_processes() {
         assert!(is_protected_process("explorer"));
         assert!(is_protected_process("lsass"));
-        assert!(is_protected_process("tinyasr-dictate"));
+        assert!(is_protected_process("tinyjarvis"));
         assert!(!is_protected_process("notepad"));
     }
 

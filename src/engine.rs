@@ -428,7 +428,7 @@ pub fn spawn_worker(
     let (tx, rx) = mpsc::channel::<EngineCmd>();
 
     let handle = thread::Builder::new()
-        .name("tinyasr-worker".to_string())
+        .name("tinyjarvis-worker".to_string())
         .spawn(move || {
             let mut engine = match AsrEngine::new(models_dir, threads) {
                 Ok(e) => e,

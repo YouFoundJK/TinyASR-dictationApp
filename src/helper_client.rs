@@ -1,4 +1,4 @@
-//! Zero-resident-DLL self-spawn subprocess bridge (`tinyasr-dictate.exe --<mode>`).
+//! Zero-resident-DLL self-spawn subprocess bridge (`tinyjarvis.exe --<mode>`).
 //!
 //! By delegating editable keyboard input (`TextInputFramework.dll`), WinRT scheduled
 //! alarms (`Windows.UI.Notifications.dll`), and COM SAPI TTS (`sapi.dll`) to a short-lived
@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use crate::win_util::CREATE_NO_WINDOW;
 
 fn current_exe_path() -> Result<PathBuf, String> {
-    std::env::current_exe().map_err(|e| format!("Failed to resolve tinyasr-dictate.exe path: {e}"))
+    std::env::current_exe().map_err(|e| format!("Failed to resolve tinyjarvis.exe path: {e}"))
 }
 
 pub fn spawn_palette_ui() -> Result<(), String> {
@@ -23,7 +23,7 @@ pub fn spawn_palette_ui() -> Result<(), String> {
         .arg("--palette")
         .spawn()
         .map(|_| ())
-        .map_err(|e| format!("Failed to launch tinyasr-dictate.exe --palette: {e}"))
+        .map_err(|e| format!("Failed to launch tinyjarvis.exe --palette: {e}"))
 }
 
 pub fn schedule_windows_alarm(
@@ -41,7 +41,7 @@ pub fn schedule_windows_alarm(
         ])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map_err(|e| format!("Failed to run tinyasr-dictate.exe --alarm-add: {e}"))?;
+        .map_err(|e| format!("Failed to run tinyjarvis.exe --alarm-add: {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(if stderr.is_empty() {
@@ -64,7 +64,7 @@ pub fn list_windows_alarms() -> Result<Vec<String>, String> {
         .arg("--alarm-list")
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map_err(|e| format!("Failed to run tinyasr-dictate.exe --alarm-list: {e}"))?;
+        .map_err(|e| format!("Failed to run tinyjarvis.exe --alarm-list: {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(if stderr.is_empty() {
@@ -92,7 +92,7 @@ pub fn cancel_windows_alarms(filter: Option<&str>) -> Result<usize, String> {
     let output = cmd
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map_err(|e| format!("Failed to run tinyasr-dictate.exe --alarm-cancel: {e}"))?;
+        .map_err(|e| format!("Failed to run tinyjarvis.exe --alarm-cancel: {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(if stderr.is_empty() {
@@ -120,7 +120,7 @@ pub fn sanitize_for_tts(input: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Manages an ephemeral `tinyasr-dictate.exe --tts` worker so `sapi.dll` never stays resident.
+/// Manages an ephemeral `tinyjarvis.exe --tts` worker so `sapi.dll` never stays resident.
 pub struct TtsController {
     child: Mutex<Option<Child>>,
 }

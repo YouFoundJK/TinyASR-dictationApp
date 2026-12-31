@@ -359,7 +359,7 @@ pub fn classify_focus_names(
         | "CASCADIA_HOSTING_WINDOW_CLASS"
         | "mintty"
         | "VirtualConsoleClass"
-        | "TinyAsrPaletteWnd" => return FocusKind::TextInput,
+        | "TinyJarvisPaletteWnd" => return FocusKind::TextInput,
         "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "CabinetWClass" => {
             return FocusKind::NonText;
         }
@@ -462,7 +462,7 @@ mod tests {
             FocusKind::TextInput
         );
         assert_eq!(
-            classify_focus_names(false, "", "TinyAsrPaletteWnd", "tinyasr-dictate.exe"),
+            classify_focus_names(false, "", "TinyJarvisPaletteWnd", "tinyjarvis.exe"),
             FocusKind::TextInput
         );
         assert_eq!(

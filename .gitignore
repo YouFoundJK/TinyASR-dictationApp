@@ -5,7 +5,7 @@
 /models/
 
 # Local user settings
-tinyasr-dictate.cfg
+tinyjarvis.cfg
 
 # Logs and OS metadata
 *.log

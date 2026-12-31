@@ -215,10 +215,10 @@ pub fn run(
 
     let hinstance: HINSTANCE = unsafe { GetModuleHandleW(ptr::null()) };
 
-    let main_class = wide("TinyAsrDictateMain");
-    let dot_class = wide("TinyAsrDictateDot");
-    let settings_class = wide("TinyAsrDictateSettings");
-    let help_class = wide("TinyAsrDictateHelp");
+    let main_class = wide("TinyJarvisMain");
+    let dot_class = wide("TinyJarvisDot");
+    let settings_class = wide("TinyJarvisSettings");
+    let help_class = wide("TinyJarvisHelp");
 
     let icon_idle = create_app_icon(
         (0x12, 0x26, 0x2E),
@@ -316,7 +316,7 @@ pub fn run(
         let main_hwnd = CreateWindowExW(
             0,
             main_class.as_ptr(),
-            wide("TinyASR Dictate").as_ptr(),
+            wide("TinyJarvis").as_ptr(),
             0,
             0,
             0,
@@ -346,7 +346,7 @@ pub fn run(
         let dot_hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED,
             dot_class.as_ptr(),
-            wide("TinyASR Dictate Pill").as_ptr(),
+            wide("TinyJarvis Pill").as_ptr(),
             WS_POPUP,
             0,
             0,
@@ -586,7 +586,7 @@ fn build_tooltip(state: &AppState) -> String {
         (AppStatus::Idle, false, _) => "Ready",
     };
     let mut s = format!(
-        "TinyASR Dictate [{status}] — {key} ({}, {})",
+        "TinyJarvis [{status}] — {key} ({}, {})",
         state.config.talk_mode.as_str(),
         state.config.lang_mode.to_uppercase()
     );
@@ -1016,8 +1016,8 @@ fn open_help_window(st: &mut AppState) {
         return;
     }
 
-    let class = wide("TinyAsrDictateHelp");
-    let title = wide("TinyASR Dictate — Voice Commands");
+    let class = wide("TinyJarvisHelp");
+    let title = wide("TinyJarvis — Voice Commands");
     let w = 460;
     let h = 410;
     let (x, y) = unsafe {
@@ -1064,7 +1064,7 @@ fn open_help_window(st: &mut AppState) {
                   • Tools: \"open vscode here\", \"ssh <host>\", \"settings bluetooth\", \"calculate 15% of 200\"\r\n\
                   • Local LLM: \"ask <q>\", \"fix grammar\", \"make concise\" (\"stop\" silences TTS)\r\n\
                   • Optional tray/Settings toggle: Speak Command Confirmations (TTS) replaces chimes\r\n\
-                  • Single config file: Edit Config & Commands... (tinyasr-dictate.cfg)\r\n\r\n\
+                  • Single config file: Edit Config & Commands... (tinyjarvis.cfg)\r\n\r\n\
                 Note: Common words like \"task\" and \"to do\" are intentionally never auto-triggered.";
 
     unsafe {
@@ -1232,8 +1232,8 @@ fn open_settings_dialog(st: &mut AppState) {
     st.pending_vk = st.config.hotkey_vk;
     st.capturing_key = false;
 
-    let class = wide("TinyAsrDictateSettings");
-    let title = wide("TinyASR Dictate — Settings");
+    let class = wide("TinyJarvisSettings");
+    let title = wide("TinyJarvis — Settings");
     let w = 360;
     let h = 414;
     let (x, y) = unsafe {
