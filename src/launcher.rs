@@ -459,6 +459,7 @@ pub struct FlowContext {
     pub remind_kw: String,
     pub kill_kw: Option<String>,
     pub settings_kw: Option<String>,
+    pub sys_kw: Option<String>,
     pub quick_access: Vec<QuickAccessLink>,
     pub ssh_hosts: Vec<String>,
     pub known_folders: Vec<(String, String)>,
@@ -477,6 +478,7 @@ impl Default for FlowContext {
             remind_kw: "remind".to_string(),
             kill_kw: None,
             settings_kw: None,
+            sys_kw: None,
             quick_access: Vec::new(),
             ssh_hosts: Vec::new(),
             known_folders: discover_known_folders(),
@@ -556,6 +558,7 @@ impl FlowContext {
 
         self.kill_kw = None;
         self.settings_kw = None;
+        self.sys_kw = None;
 
         for plugin in plugins.values() {
             if plugin.get("Disabled").and_then(|v| v.as_bool()) == Some(true) {
@@ -578,6 +581,7 @@ impl FlowContext {
                 "Remind Me" => self.remind_kw = kw.to_string(),
                 "Process Killer" => self.kill_kw = Some(kw.to_string()),
                 "Windows Settings" => self.settings_kw = Some(kw.to_string()),
+                "System Commands" if kw != "*" => self.sys_kw = Some(kw.to_string()),
                 _ => {}
             }
         }
@@ -1137,6 +1141,58 @@ fn strip_here_suffix(text: &str) -> Option<&str> {
     None
 }
 
+fn try_rewrite_system_command(cleaned: &str, sys_kw: Option<&str>) -> Option<String> {
+    let trimmed = cleaned
+        .trim()
+        .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?' | ',' | ';' | ':'))
+        .trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let norm = trimmed
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    let cmd = match norm.as_str() {
+        "shutdown"
+        | "shut down"
+        | "shut down pc"
+        | "shut down computer"
+        | "shut down laptop"
+        | "power off"
+        | "turn off pc"
+        | "turn off computer"
+        | "turn off laptop" => "shutdown",
+        "restart"
+        | "reboot"
+        | "restart pc"
+        | "restart computer"
+        | "restart laptop"
+        | "reboot pc"
+        | "reboot computer"
+        | "reboot laptop" => "restart",
+        "sleep"
+        | "sleep pc"
+        | "sleep computer"
+        | "sleep laptop"
+        | "put to sleep"
+        | "put pc to sleep"
+        | "put computer to sleep"
+        | "put laptop to sleep"
+        | "go to sleep" => "sleep",
+        "hibernate" | "hibernate pc" | "hibernate computer" | "hibernate laptop" => "hibernate",
+        "lock" | "lock screen" | "lock pc" | "lock computer" | "lock laptop" => "lock",
+        "logoff" | "log off" | "log out" | "logout" | "sign out" | "sign off" => "logoff",
+        "empty recycle bin" | "empty trash" | "clear recycle bin" => "empty recycle bin",
+        _ => return None,
+    };
+    Some(match sys_kw {
+        Some(kw) if !kw.is_empty() => format!("{kw} {cmd}"),
+        _ => cmd.to_string(),
+    })
+}
+
 fn is_safe_tool_token(s: &str) -> bool {
     !s.is_empty()
         && s.chars()
@@ -1442,6 +1498,12 @@ fn resolve_with_context(
                 rule_matched: true,
             });
         }
+    }
+    if let Some(query) = try_rewrite_system_command(cleaned, ctx.sys_kw.as_deref()) {
+        return Ok(ResolvedCommand {
+            query,
+            rule_matched: true,
+        });
     }
 
     // 8. Fallback: pass directly to Flow Launcher fuzzy search
@@ -2086,5 +2148,52 @@ mod tests {
             parse_ssh_config_hosts(ssh_cfg),
             vec!["github.com", "chimera", "chimera-compute"]
         );
+    }
+
+    #[test]
+    fn routes_flow_system_commands() {
+        let mut ctx = FlowContext::default();
+        let mut no_cwd = || None;
+
+        for (spoken, expected) in [
+            ("shut down", "shutdown"),
+            ("shut down computer.", "shutdown"),
+            ("sleep", "sleep"),
+            ("put computer to sleep", "sleep"),
+            ("reboot", "restart"),
+            ("lock screen", "lock"),
+            ("log out", "logoff"),
+            ("empty trash", "empty recycle bin"),
+            ("hibernate", "hibernate"),
+        ] {
+            let res = resolve_with_context(spoken, &[], &ctx, &mut no_cwd).unwrap();
+            assert_eq!(res.query, expected, "spoken={spoken:?}");
+            assert!(res.rule_matched, "spoken={spoken:?}");
+        }
+
+        // Remind Me still takes priority over system command keywords.
+        let rem = resolve_with_context(
+            "remind me to shut down the server in 5 minutes",
+            &[],
+            &ctx,
+            &mut no_cwd,
+        )
+        .unwrap();
+        assert_eq!(rem.query, "remind add in 5 minutes to shut down the server");
+        assert!(rem.rule_matched);
+
+        // Respects custom non-* ActionKeyword for System Commands in Flow Launcher settings.
+        let settings_json = r#"{
+            "PluginSettings": {
+                "Plugins": {
+                    "sys": { "Name": "System Commands", "Disabled": false, "ActionKeywords": ["sys"] }
+                }
+            }
+        }"#;
+        ctx.apply_flow_settings_json(settings_json);
+        assert_eq!(ctx.sys_kw.as_deref(), Some("sys"));
+        let res = resolve_with_context("shut down", &[], &ctx, &mut no_cwd).unwrap();
+        assert_eq!(res.query, "sys shutdown");
+        assert!(res.rule_matched);
     }
 }

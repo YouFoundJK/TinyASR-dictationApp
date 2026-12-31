@@ -92,6 +92,20 @@ pub struct DiscoveredPack {
     pub langs: Vec<String>,
 }
 
+pub fn default_enter_phrases() -> Vec<String> {
+    ["press enter", "hit enter", "send prompt", "submit now"]
+        .into_iter()
+        .map(String::from)
+        .collect()
+}
+
+pub fn default_escape_phrases() -> Vec<String> {
+    ["press escape", "hit escape"]
+        .into_iter()
+        .map(String::from)
+        .collect()
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub hotkey_vk: u32,
@@ -110,6 +124,8 @@ pub struct Config {
     pub flow_launcher_enabled: bool,
     pub flow_launcher_hotkey: String,
     pub flow_launcher_wake_words: Vec<String>,
+    pub enter_phrases: Vec<String>,
+    pub escape_phrases: Vec<String>,
     pub raw_commands_section: String,
     pub threads: usize,
 }
@@ -134,6 +150,8 @@ impl Default for Config {
             flow_launcher_enabled: true,
             flow_launcher_hotkey: crate::launcher::DEFAULT_FLOW_HOTKEY.to_string(),
             flow_launcher_wake_words: crate::launcher::default_wake_words(),
+            enter_phrases: default_enter_phrases(),
+            escape_phrases: default_escape_phrases(),
             raw_commands_section: String::new(),
             threads,
         }
@@ -251,6 +269,20 @@ impl Config {
                             cfg.flow_launcher_wake_words = words;
                         }
                     }
+                    "enter_phrases" => {
+                        cfg.enter_phrases = v
+                            .split(',')
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                    }
+                    "escape_phrases" => {
+                        cfg.escape_phrases = v
+                            .split(',')
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                    }
                     "threads" => {
                         if let Ok(t) = v.parse::<usize>() {
                             cfg.threads = t.clamp(1, 8);
@@ -331,6 +363,8 @@ impl Config {
              flow_launcher_enabled={}\n\
              flow_launcher_hotkey={}\n\
              flow_launcher_wake_words={}\n\
+             enter_phrases={}\n\
+             escape_phrases={}\n\
              threads={}\n\
              \n\
              [commands]\n\
@@ -348,16 +382,46 @@ impl Config {
             self.flow_launcher_enabled,
             self.flow_launcher_hotkey,
             self.flow_launcher_wake_words.join(","),
+            self.enter_phrases.join(","),
+            self.escape_phrases.join(","),
             self.threads,
         )
     }
 
     pub fn save(&self) -> Result<(), String> {
         let path = Self::config_path();
-        let disk_commands = fs::read_to_string(&path)
-            .ok()
-            .map(|c| Self::read_commands_section(&c));
-        let text = self.serialize(disk_commands.as_deref());
+        let disk_text = fs::read_to_string(&path).ok();
+        let disk_commands = disk_text.as_deref().map(Self::read_commands_section);
+        // Preserve hand-edited enter_phrases / escape_phrases on disk since the GUI has no fields for them.
+        let mut to_save = self.clone();
+        if let Some(raw) = disk_text.as_deref() {
+            let mut has_enter = false;
+            let mut has_escape = false;
+            for line in raw.lines() {
+                let t = line.trim();
+                if t.eq_ignore_ascii_case("[commands]") {
+                    break;
+                }
+                if let Some((k, _)) = t.split_once('=') {
+                    let k = k.trim();
+                    if k == "enter_phrases" {
+                        has_enter = true;
+                    } else if k == "escape_phrases" {
+                        has_escape = true;
+                    }
+                }
+            }
+            if has_enter || has_escape {
+                let disk_cfg = Self::parse_str(raw);
+                if has_enter {
+                    to_save.enter_phrases = disk_cfg.enter_phrases;
+                }
+                if has_escape {
+                    to_save.escape_phrases = disk_cfg.escape_phrases;
+                }
+            }
+        }
+        let text = to_save.serialize(disk_commands.as_deref());
         let tmp_path = path.with_extension("cfg.tmp");
         fs::write(&tmp_path, text)
             .map_err(|e| format!("Failed to write {}: {e}", tmp_path.display()))?;
@@ -691,7 +755,26 @@ mod tests {
         assert!(cfg.flow_launcher_enabled);
         assert_eq!(cfg.flow_launcher_hotkey, "Alt+S");
         assert_eq!(cfg.flow_launcher_wake_words, vec!["hey system", "hey launcher"]);
+        assert_eq!(cfg.enter_phrases, default_enter_phrases());
+        assert_eq!(cfg.escape_phrases, default_escape_phrases());
         assert!(cfg.raw_commands_section.contains("vscode here"));
+    }
+
+    #[test]
+    fn enter_and_escape_phrases_roundtrip_and_allow_disable() {
+        let input = "\
+            enter_phrases=press enter, send it , GO AHEAD\n\
+            escape_phrases=cancel that\n";
+        let cfg = Config::parse_str(input);
+        assert_eq!(cfg.enter_phrases, vec!["press enter", "send it", "go ahead"]);
+        assert_eq!(cfg.escape_phrases, vec!["cancel that"]);
+        let serialized = cfg.serialize(None);
+        assert!(serialized.contains("enter_phrases=press enter,send it,go ahead\n"));
+        assert!(serialized.contains("escape_phrases=cancel that\n"));
+
+        let disabled = Config::parse_str("enter_phrases=\nescape_phrases=\n");
+        assert!(disabled.enter_phrases.is_empty());
+        assert!(disabled.escape_phrases.is_empty());
     }
 
     #[test]

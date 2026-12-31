@@ -55,7 +55,11 @@ pub enum ControlCmd {
 
 /// Detects standalone voice control commands before formatting or typing.
 /// Only matches when the entire normalized utterance is the exact command phrase.
-pub fn detect_control_command(raw_text: &str) -> Option<ControlCmd> {
+pub fn detect_control_command_with_phrases(
+    raw_text: &str,
+    enter_phrases: &[String],
+    escape_phrases: &[String],
+) -> Option<ControlCmd> {
     let mut norm = String::with_capacity(raw_text.len());
     let mut prev_space = true;
     for ch in raw_text.chars() {
@@ -81,19 +85,28 @@ pub fn detect_control_command(raw_text: &str) -> Option<ControlCmd> {
     }
     if crate::phonetic::matches_standalone_phrase(
         norm,
-        &["press enter", "hit enter", "send prompt", "submit now"],
+        enter_phrases,
         crate::phonetic::STRICT_CMD_THRESHOLD,
     ) {
         return Some(ControlCmd::PressEnter);
     }
     if crate::phonetic::matches_standalone_phrase(
         norm,
-        &["press escape", "hit escape"],
+        escape_phrases,
         crate::phonetic::STRICT_CMD_THRESHOLD,
     ) {
         return Some(ControlCmd::PressEscape);
     }
     None
+}
+
+#[cfg(test)]
+pub fn detect_control_command(raw_text: &str) -> Option<ControlCmd> {
+    detect_control_command_with_phrases(
+        raw_text,
+        &crate::config::default_enter_phrases(),
+        &crate::config::default_escape_phrases(),
+    )
 }
 
 struct PendingJobGuard<'a> {
@@ -410,6 +423,25 @@ pub fn spawn_worker(
 
             let mut hf_needs_leading_space = false;
             let mut command_table = crate::launcher::CommandTable::new();
+            let cfg_path = crate::config::Config::config_path();
+            let mut phrase_cache_mtime: Option<std::time::SystemTime> = None;
+            let mut enter_phrases = crate::config::default_enter_phrases();
+            let mut escape_phrases = crate::config::default_escape_phrases();
+            let reload_phrases = |path: &std::path::Path,
+                                  cached_mtime: &mut Option<std::time::SystemTime>,
+                                  enter: &mut Vec<String>,
+                                  escape: &mut Vec<String>| {
+                let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+                if mtime != *cached_mtime {
+                    *cached_mtime = mtime;
+                    if let Ok(text) = std::fs::read_to_string(path) {
+                        let parsed = crate::config::Config::parse_str(&text);
+                        *enter = parsed.enter_phrases;
+                        *escape = parsed.escape_phrases;
+                    }
+                }
+            };
+            reload_phrases(&cfg_path, &mut phrase_cache_mtime, &mut enter_phrases, &mut escape_phrases);
 
             while let Ok(cmd) = rx.recv() {
                 match cmd {
@@ -456,7 +488,17 @@ pub fn spawn_worker(
                         match engine.transcribe(&audio, &lang_mode, &lid_langs) {
                             Ok((raw_text, lang)) => {
                                 let infer_ms = t0.elapsed().as_millis();
-                                if let Some(cmd) = detect_control_command(&raw_text) {
+                                reload_phrases(
+                                    &cfg_path,
+                                    &mut phrase_cache_mtime,
+                                    &mut enter_phrases,
+                                    &mut escape_phrases,
+                                );
+                                if let Some(cmd) = detect_control_command_with_phrases(
+                                    &raw_text,
+                                    &enter_phrases,
+                                    &escape_phrases,
+                                ) {
                                     chatter_strikes.store(0, Ordering::Release);
                                     match cmd {
                                         ControlCmd::WakeUpListener => {
@@ -931,6 +973,34 @@ mod tests {
             None
         );
         assert_eq!(detect_control_command("enter"), None);
+    }
+
+    #[test]
+    fn detects_custom_enter_and_escape_phrases() {
+        let enter = vec!["send it".to_string(), "go ahead".to_string()];
+        let escape = vec!["cancel that".to_string()];
+        assert_eq!(
+            detect_control_command_with_phrases("Send it!", &enter, &escape),
+            Some(ControlCmd::PressEnter)
+        );
+        assert_eq!(
+            detect_control_command_with_phrases("go ahead.", &enter, &escape),
+            Some(ControlCmd::PressEnter)
+        );
+        assert_eq!(
+            detect_control_command_with_phrases("Cancel that", &enter, &escape),
+            Some(ControlCmd::PressEscape)
+        );
+        // Embedded sentence must still NOT trigger.
+        assert_eq!(
+            detect_control_command_with_phrases("I will send it tomorrow", &enter, &escape),
+            None
+        );
+        // Removed default phrase no longer triggers.
+        assert_eq!(
+            detect_control_command_with_phrases("press enter", &enter, &escape),
+            None
+        );
     }
 
     #[test]

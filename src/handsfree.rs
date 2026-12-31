@@ -11,6 +11,7 @@ use cpal::{SampleFormat, Stream, StreamConfig};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
+use crate::aec::{AecMetrics, AecProcessor, SpkSampleRing};
 use crate::audio::{TARGET_SAMPLE_RATE, compute_level};
 use crate::config::OutputMode;
 use crate::debug_log::DebugLogger;
@@ -24,13 +25,13 @@ pub const PREROLL_CHUNKS: usize = 25; // ~800 ms: preserves soft-onset words lik
 pub const VAD_START_PROB: f32 = 0.55;
 pub const VAD_CONT_PROB: f32 = 0.35;
 pub const START_CONSEC_CHUNKS: usize = 2; // 64 ms debounce when speakers are silent
-const START_CONSEC_SPEAKER_CHUNKS: usize = 3; // 96 ms debounce over active speakers
+const START_CONSEC_SPEAKER_CHUNKS: usize = 6; // 192 ms sustained speech over active speakers
 pub const MIC_RMS_GATE: f32 = 0.005;
 pub const SPEAKER_GATE_RMS: f32 = 0.004;
 /// Rolling speaker peak-hold window covering DAC + speaker + room reverb + mic + ADC latency.
 const SPK_ENV_CHUNKS: usize = 10; // 10 * 32 ms = 320 ms
 /// Minimum mic-to-speaker ratio floor required to treat audio as user speech over speakers.
-pub const SPEAKER_BLEED_RATIO: f32 = 0.35;
+pub const SPEAKER_BLEED_RATIO: f32 = 0.30;
 /// Safety multiplier above the adaptively learned room bleed gain.
 const BLEED_MARGIN: f32 = 1.45;
 /// Maximum adaptive bleed gain (covers louder speakers without locking out normal speech).
@@ -41,6 +42,12 @@ const BLEED_ADAPT_MIN_SPK: f32 = 0.02;
 const CONT_DEBOUNCE_SPEAKER: usize = 2;
 /// Minimum mic RMS required to intentionally start a new utterance while speakers are active.
 const SPEAKER_OVERRIDE_MIN_MIC: f32 = 0.035;
+/// Minimum post-AEC clean RMS required to start a new utterance over active speakers.
+const AEC_START_MIN_CLEAN_MIC: f32 = 0.018;
+/// Minimum VAD probability required to start a new utterance over active speakers.
+const AEC_START_MIN_VAD: f32 = 0.62;
+/// Quiet post-resume guard preventing media unpause transients from re-triggering barge-in.
+const POST_RESUME_GUARD: Duration = Duration::from_millis(350);
 /// Envelope cross-correlation window (12 * 32 ms = 384 ms) and lag search (0..=192 ms).
 const CORR_WINDOW: usize = 12;
 const CORR_MAX_LAG: usize = 6;
@@ -60,8 +67,9 @@ const MAX_PENDING_HF_JOBS: usize = 2;
 const NON_INPUT_MAX_CHUNKS: usize = 156; // ~5.0 s max utterance when focused on a known non-text window
 const CHATTER_AUTO_SLEEP_STRIKES: usize = 3;
 const LOOPBACK_STALE_MS: u64 = 250;
-const MEDIA_RESUME_GRACE_FAST: Duration = Duration::from_millis(300);
-const MEDIA_RESUME_GRACE_PATIENT: Duration = Duration::from_millis(700);
+const MEDIA_RESUME_GRACE_FAST: Duration = Duration::from_millis(800);
+const MEDIA_RESUME_GRACE_PATIENT: Duration = Duration::from_millis(1000);
+const MEDIA_REBOUND_WINDOW: Duration = Duration::from_secs(3);
 const MEDIA_PAUSE_VERIFY_MS: u64 = 600;
 const MONITOR_INTERVAL: Duration = Duration::from_secs(2);
 const SUPPRESS_LOG_COOLDOWN: Duration = Duration::from_millis(400);
@@ -136,6 +144,7 @@ pub enum SegmentEvent {
 pub struct LinearResampler {
     src_rate: u32,
     dst_rate: u32,
+    nominal_step: f64,
     step: f64,
     phase: f64,
     prev_sample: Option<f32>,
@@ -151,9 +160,22 @@ impl LinearResampler {
         Self {
             src_rate,
             dst_rate,
+            nominal_step: step,
             step,
             phase: 0.0,
             prev_sample: None,
+        }
+    }
+
+    #[inline]
+    pub fn nominal_step(&self) -> f64 {
+        self.nominal_step
+    }
+
+    #[inline]
+    pub fn set_step(&mut self, step: f64) {
+        if step.is_finite() && step > 0.0 {
+            self.step = step;
         }
     }
 
@@ -161,7 +183,7 @@ impl LinearResampler {
         if input.is_empty() || self.src_rate == 0 || self.dst_rate == 0 {
             return;
         }
-        if self.src_rate == self.dst_rate {
+        if self.src_rate == self.dst_rate && (self.step - 1.0).abs() < 1e-9 {
             out.extend_from_slice(input);
             self.prev_sample = input.last().copied();
             return;
@@ -468,6 +490,26 @@ impl VadSegmenter {
         mic_rms: f32,
         spk_rms: f32,
     ) -> SegmentEvent {
+        self.push_chunk_inner(chunk, vad_prob, mic_rms, spk_rms, None)
+    }
+
+    pub fn push_chunk_with_aec(
+        &mut self,
+        clean_chunk: &[f32],
+        vad_prob: f32,
+        aec: AecMetrics,
+    ) -> SegmentEvent {
+        self.push_chunk_inner(clean_chunk, vad_prob, aec.clean_rms, aec.spk_rms, Some(aec))
+    }
+
+    fn push_chunk_inner(
+        &mut self,
+        chunk: &[f32],
+        vad_prob: f32,
+        mic_rms: f32,
+        spk_rms: f32,
+        aec: Option<AecMetrics>,
+    ) -> SegmentEvent {
         debug_assert_eq!(chunk.len(), CHUNK_SAMPLES);
 
         // Guard against NaN/inf poisoning or failing the speaker gate open.
@@ -476,13 +518,15 @@ impl VadSegmenter {
         }
         let spk_non_finite = !spk_rms.is_finite();
         let spk_clean = if spk_non_finite { 0.0 } else { spk_rms };
-        self.push_corr_samples(mic_rms, spk_clean);
-        let spk_env = self.update_spk_env(spk_clean);
+        let corr_mic = aec.map_or(mic_rms, |m| m.raw_mic_rms);
+        self.push_corr_samples(corr_mic, spk_clean);
+        let spk_env = self.update_spk_env(spk_clean).max(aec.map_or(0.0, |m| m.spk_env));
         let speaker_active = spk_non_finite || spk_env > SPEAKER_GATE_RMS;
         let bleed_thresh = (self.bleed_gain * BLEED_MARGIN).max(SPEAKER_BLEED_RATIO);
 
         if !self.speaking {
             let is_speech = vad_prob >= VAD_START_PROB && mic_rms >= MIC_RMS_GATE;
+            let raw_is_speech = vad_prob >= VAD_START_PROB && corr_mic >= MIC_RMS_GATE;
 
             if speaker_active {
                 let echo_corr = if spk_non_finite {
@@ -491,55 +535,71 @@ impl VadSegmenter {
                     self.max_envelope_correlation()
                 };
                 self.last_corr = echo_corr;
-                let need_mic = (spk_env * bleed_thresh).max(SPEAKER_OVERRIDE_MIN_MIC);
+                let need_mic = if aec.is_some() {
+                    AEC_START_MIN_CLEAN_MIC
+                } else {
+                    (spk_env * bleed_thresh).max(SPEAKER_OVERRIDE_MIN_MIC)
+                };
                 self.last_need_mic = need_mic;
-                // SNR escape hatch: if user is overwhelmingly louder than speakers, do not let a
-                // short-window envelope correlation veto intentional barge-in.
-                let overwhelmingly_louder = !spk_non_finite
-                    && mic_rms >= 0.08
-                    && mic_rms >= spk_env * bleed_thresh * 1.6;
-                let correlated_echo =
-                    spk_non_finite || (!overwhelmingly_louder && echo_corr >= CORR_ECHO_THRESHOLD);
-                let can_override = !self.strict_speaker_gate
-                    && !correlated_echo
-                    && !spk_non_finite
-                    && vad_prob >= VAD_START_PROB
-                    && mic_rms >= SPEAKER_OVERRIDE_MIN_MIC
-                    && mic_rms >= spk_env * bleed_thresh;
-                if !can_override {
-                    self.last_suppress_reason = if self.strict_speaker_gate {
-                        "strict"
-                    } else if spk_non_finite {
-                        "spk_nan"
-                    } else if correlated_echo && mic_rms < need_mic {
-                        "corr+ratio"
+
+                let (can_override, suppress_reason) = if self.strict_speaker_gate {
+                    (false, "strict")
+                } else if spk_non_finite {
+                    (false, "spk_nan")
+                } else if let Some(m) = aec {
+                    // Post-AEC gate: speaker waveform has already been subtracted and subband-suppressed.
+                    let corr_ok = echo_corr < CORR_ECHO_THRESHOLD
+                        || (m.nearend_dominant() && m.nearend_bands >= 5 && m.clean_rms >= 0.045);
+                    if !corr_ok {
+                        (false, "corr")
+                    } else if !m.nearend_dominant() {
+                        (false, "aec_echo")
+                    } else if m.clean_rms < AEC_START_MIN_CLEAN_MIC {
+                        (false, "aec_mic")
+                    } else if vad_prob < AEC_START_MIN_VAD {
+                        (false, "vad")
+                    } else {
+                        (true, "")
+                    }
+                } else {
+                    // Fallback scalar gate (used by unit tests / no-AEC callers).
+                    let correlated_echo = echo_corr >= CORR_ECHO_THRESHOLD;
+                    if correlated_echo && mic_rms < need_mic {
+                        (false, "corr+ratio")
                     } else if correlated_echo {
-                        "corr"
+                        (false, "corr")
                     } else if mic_rms < SPEAKER_OVERRIDE_MIN_MIC
                         && mic_rms >= spk_env * bleed_thresh
                     {
-                        "min_mic"
+                        (false, "min_mic")
                     } else if mic_rms < spk_env * bleed_thresh {
-                        "ratio"
+                        (false, "ratio")
+                    } else if vad_prob < VAD_START_PROB {
+                        (false, "vad")
                     } else {
-                        "vad"
-                    };
+                        (true, "")
+                    }
+                };
+
+                if !can_override {
+                    self.last_suppress_reason = suppress_reason;
                     // Only adapt `bleed_gain` on confident speaker-only frames (avoids latching onto
                     // user voice or quiet-speaker noise spikes).
                     let confident_speaker_only = !spk_non_finite
                         && spk_env >= BLEED_ADAPT_MIN_SPK
                         && (vad_prob < VAD_CONT_PROB || echo_corr >= CORR_ECHO_THRESHOLD);
                     if confident_speaker_only {
-                        let ratio = (mic_rms / spk_env).clamp(0.0, BLEED_GAIN_MAX);
+                        let ratio = (corr_mic / spk_env).clamp(0.0, BLEED_GAIN_MAX);
                         if ratio > self.bleed_gain {
-                            self.bleed_gain = self.bleed_gain * 0.92 + ratio * 0.08;
+                            self.bleed_gain = self.bleed_gain * 0.80 + ratio * 0.20;
                         } else {
-                            self.bleed_gain = (self.bleed_gain * 0.992).max(0.15);
+                            self.bleed_gain = (self.bleed_gain * 0.9995).max(0.20);
                         }
                     }
-                    self.consec_speech = self.consec_speech.saturating_sub(1);
+                    // Strict reset so intermittent resonant spikes never ratchet into a trigger.
+                    self.consec_speech = 0;
                     self.push_preroll(chunk);
-                    if is_speech {
+                    if raw_is_speech {
                         return SegmentEvent::Suppressed {
                             mic_rms,
                             spk_rms: spk_env,
@@ -605,9 +665,18 @@ impl VadSegmenter {
             self.vad_peak = vad_prob;
         }
 
-        let speaker_bleed_only = speaker_active && mic_rms < spk_env * bleed_thresh;
-        let frame_is_speech =
-            !speaker_bleed_only && vad_prob >= VAD_CONT_PROB && mic_rms >= MIC_RMS_GATE * 0.6;
+        let frame_is_speech = if let Some(m) = aec {
+            if speaker_active {
+                vad_prob >= VAD_CONT_PROB
+                    && m.clean_rms >= MIC_RMS_GATE * 0.8
+                    && m.clean_rms >= m.raw_mic_rms * 0.35
+            } else {
+                vad_prob >= VAD_CONT_PROB && mic_rms >= MIC_RMS_GATE * 0.6
+            }
+        } else {
+            let speaker_bleed_only = speaker_active && mic_rms < spk_env * bleed_thresh;
+            !speaker_bleed_only && vad_prob >= VAD_CONT_PROB && mic_rms >= MIC_RMS_GATE * 0.6
+        };
         if frame_is_speech {
             if speaker_active {
                 self.consec_cont_speech += 1;
@@ -682,11 +751,13 @@ impl VadSegmenter {
 
 /// Passive WASAPI loopback monitor on the default output device.
 /// Audio callback is strictly lock-free and allocation-free.
-/// Packs `(timestamp_ms << 32) | rms_bits` into a single `AtomicU64` so reads are always coherent.
+/// Packs `(timestamp_ms << 32) | rms_bits` into a single `AtomicU64` so reads are always coherent,
+/// and mirrors mono samples into a lock-free SPSC ring for real-time AEC subtraction.
 struct LoopbackMonitor {
     _stream: Stream,
     packed: Arc<AtomicU64>,
-    peak_rms_bits: Arc<AtomicU32>,
+    ring: Arc<SpkSampleRing>,
+    sample_rate: u32,
     epoch: Instant,
     device_name: String,
     errored: Arc<AtomicBool>,
@@ -698,20 +769,6 @@ impl LoopbackMonitor {
         let ts = ts_ms.max(1).min(u32::MAX as u64);
         let rms_bits = if rms.is_finite() { rms.max(0.0) } else { 0.0 }.to_bits();
         (ts << 32) | (rms_bits as u64)
-    }
-
-    #[inline]
-    fn update_peak(peak: &AtomicU32, rms: f32) {
-        if !rms.is_finite() || rms <= 0.0 {
-            return;
-        }
-        let mut cur = peak.load(Ordering::Relaxed);
-        while rms > f32::from_bits(cur) {
-            match peak.compare_exchange_weak(cur, rms.to_bits(), Ordering::Relaxed, Ordering::Relaxed) {
-                Ok(_) => break,
-                Err(next) => cur = next,
-            }
-        }
     }
 
     fn start(epoch: Instant, debug_logger: Arc<DebugLogger>) -> Result<Self, String> {
@@ -726,12 +783,13 @@ impl LoopbackMonitor {
 
         let sample_format = supported.sample_format();
         let config: StreamConfig = supported.into();
+        let sample_rate = config.sample_rate.0;
         let channels = config.channels.max(1) as usize;
 
         let packed = Arc::new(AtomicU64::new(0));
         let packed_cb = Arc::clone(&packed);
-        let peak_rms_bits = Arc::new(AtomicU32::new(0));
-        let peak_cb = Arc::clone(&peak_rms_bits);
+        let ring = Arc::new(SpkSampleRing::new(sample_rate));
+        let ring_cb = Arc::clone(&ring);
         let err_logged = Arc::new(AtomicBool::new(false));
         let errored = Arc::new(AtomicBool::new(false));
         let errored_cb = Arc::clone(&errored);
@@ -747,10 +805,9 @@ impl LoopbackMonitor {
             SampleFormat::F32 => device.build_input_stream(
                 &config,
                 move |data: &[f32], _| {
-                    let rms = calc_rms_f32(data, channels);
+                    let rms = ring_cb.push_mono_f32(data, channels);
                     let ts = epoch.elapsed().as_millis() as u64 + 1;
                     packed_cb.store(Self::pack(ts, rms), Ordering::Relaxed);
-                    Self::update_peak(&peak_cb, rms);
                 },
                 err_fn,
                 None,
@@ -758,10 +815,9 @@ impl LoopbackMonitor {
             SampleFormat::I16 => device.build_input_stream(
                 &config,
                 move |data: &[i16], _| {
-                    let rms = calc_rms_i16(data, channels);
+                    let rms = ring_cb.push_mono_i16(data, channels);
                     let ts = epoch.elapsed().as_millis() as u64 + 1;
                     packed_cb.store(Self::pack(ts, rms), Ordering::Relaxed);
-                    Self::update_peak(&peak_cb, rms);
                 },
                 err_fn,
                 None,
@@ -769,10 +825,9 @@ impl LoopbackMonitor {
             SampleFormat::U16 => device.build_input_stream(
                 &config,
                 move |data: &[u16], _| {
-                    let rms = calc_rms_u16(data, channels);
+                    let rms = ring_cb.push_mono_u16(data, channels);
                     let ts = epoch.elapsed().as_millis() as u64 + 1;
                     packed_cb.store(Self::pack(ts, rms), Ordering::Relaxed);
-                    Self::update_peak(&peak_cb, rms);
                 },
                 err_fn,
                 None,
@@ -788,7 +843,8 @@ impl LoopbackMonitor {
         Ok(Self {
             _stream: stream,
             packed,
-            peak_rms_bits,
+            ring,
+            sample_rate,
             epoch,
             device_name,
             errored,
@@ -803,6 +859,23 @@ impl LoopbackMonitor {
         &self.device_name
     }
 
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn is_fresh(&self, max_age_ms: u64) -> bool {
+        let ts = self.packed.load(Ordering::Relaxed) >> 32;
+        if ts == 0 {
+            return false;
+        }
+        let now = self.epoch.elapsed().as_millis() as u64 + 1;
+        now.saturating_sub(ts) <= max_age_ms
+    }
+
+    fn drain_samples(&self, out: &mut Vec<f32>) -> usize {
+        self.ring.drain_into(out)
+    }
+
     fn current_rms(&self) -> f32 {
         let p = self.packed.load(Ordering::Relaxed);
         let ts = p >> 32;
@@ -814,23 +887,6 @@ impl LoopbackMonitor {
             0.0
         } else {
             f32::from_bits(p as u32)
-        }
-    }
-
-    /// Returns and clears the peak loopback RMS seen since the previous call.
-    /// Avoids falling back to stale `current_rms()` so stalled loopback callbacks don't extend phantom hold.
-    fn take_peak_rms(&self) -> f32 {
-        let p = self.packed.load(Ordering::Relaxed);
-        let ts = p >> 32;
-        if ts == 0 {
-            return 0.0;
-        }
-        let now = self.epoch.elapsed().as_millis() as u64 + 1;
-        let peak = f32::from_bits(self.peak_rms_bits.swap(0, Ordering::Relaxed));
-        if now.saturating_sub(ts) > LOOPBACK_STALE_MS {
-            0.0
-        } else {
-            peak
         }
     }
 }
@@ -856,62 +912,6 @@ fn calc_rms_f32(data: &[f32], channels: usize) -> f32 {
                 sum_sq += s * s;
                 count += 1;
             }
-        }
-    }
-    if count > 0 {
-        (sum_sq / count as f32).sqrt()
-    } else {
-        0.0
-    }
-}
-
-fn calc_rms_i16(data: &[i16], channels: usize) -> f32 {
-    if data.is_empty() {
-        return 0.0;
-    }
-    let scale = 1.0 / (i16::MAX as f32 + 1.0);
-    let mut sum_sq = 0.0f32;
-    let mut count = 0usize;
-    if channels == 1 {
-        for &r in data {
-            let s = r as f32 * scale;
-            sum_sq += s * s;
-            count += 1;
-        }
-    } else {
-        let inv = scale / channels as f32;
-        for frame in data.chunks_exact(channels) {
-            let s = frame.iter().map(|&r| r as f32).sum::<f32>() * inv;
-            sum_sq += s * s;
-            count += 1;
-        }
-    }
-    if count > 0 {
-        (sum_sq / count as f32).sqrt()
-    } else {
-        0.0
-    }
-}
-
-fn calc_rms_u16(data: &[u16], channels: usize) -> f32 {
-    if data.is_empty() {
-        return 0.0;
-    }
-    let scale = 1.0 / 32768.0;
-    let mut sum_sq = 0.0f32;
-    let mut count = 0usize;
-    if channels == 1 {
-        for &r in data {
-            let s = (r as f32 - 32768.0) * scale;
-            sum_sq += s * s;
-            count += 1;
-        }
-    } else {
-        let inv = scale / channels as f32;
-        for frame in data.chunks_exact(channels) {
-            let s = frame.iter().map(|&r| r as f32 - 32768.0).sum::<f32>() * inv;
-            sum_sq += s * s;
-            count += 1;
         }
     }
     if count > 0 {
@@ -1197,8 +1197,18 @@ impl HandsFreeHandle {
                 let mut paused_by_us = false;
                 let mut pause_sent_at: Option<Instant> = None;
                 let mut resume_at: Option<Instant> = None;
+                let mut last_resumed_at: Option<Instant> = None;
+                let mut was_manual = false;
 
                 let mut resampler = LinearResampler::new(src_rate, TARGET_SAMPLE_RATE);
+                let mut spk_resampler = LinearResampler::new(
+                    loopback.as_ref().map_or(TARGET_SAMPLE_RATE, |m| m.sample_rate()),
+                    TARGET_SAMPLE_RATE,
+                );
+                let mut aec = AecProcessor::new();
+                let mut spk_raw_scratch: Vec<f32> = Vec::with_capacity(4096);
+                let mut pending_spk_16k: Vec<f32> = Vec::with_capacity(CHUNK_SAMPLES * 8);
+                let mut clean_chunk = [0.0f32; CHUNK_SAMPLES];
                 let mut vad_state = tinyasr::VadState::new();
                 let mut segmenter = VadSegmenter::new();
                 let mut pending_16k: Vec<f32> = Vec::with_capacity(CHUNK_SAMPLES * 4);
@@ -1209,9 +1219,12 @@ impl HandsFreeHandle {
                 let mut last_input_tick = output::last_user_input_tick();
                 let mut utterance_non_text = false;
                 let mut monitor_mic_max = 0.0f32;
+                let mut monitor_raw_mic_max = 0.0f32;
                 let mut monitor_spk_max = 0.0f32;
                 let mut monitor_vad_max = 0.0f32;
                 let mut monitor_corr_max = 0.0f32;
+                let mut monitor_erle_max = 0.0f32;
+                let mut monitor_nbands_max = 0u8;
 
                 let dispatch_finished = |audio: Vec<f32>,
                                          reason: EndReason,
@@ -1283,6 +1296,9 @@ impl HandsFreeHandle {
                         match LoopbackMonitor::start(epoch, Arc::clone(&debug_logger)) {
                             Ok(m) => {
                                 loopback_retry_logged = false;
+                                aec.reset();
+                                spk_resampler = LinearResampler::new(m.sample_rate(), TARGET_SAMPLE_RATE);
+                                pending_spk_16k.clear();
                                 debug_logger.log("LOOPBACK_RECONNECTED", "reason=errored");
                                 loopback = Some(m);
                             }
@@ -1320,6 +1336,7 @@ impl HandsFreeHandle {
                     // Auto-resume media after the grace window if user stopped speaking.
                     if paused_by_us
                         && !segmenter.is_speaking()
+                        && segmenter.consec_speech() == 0
                         && !manual_t.load(Ordering::Acquire)
                         && let Some(at) = resume_at
                         && Instant::now() >= at
@@ -1335,6 +1352,7 @@ impl HandsFreeHandle {
                                 .is_none_or(|lb| lb.current_rms() <= SPEAKER_GATE_RMS)
                             && output::send_media_play_pause().is_ok()
                         {
+                            last_resumed_at = Some(Instant::now());
                             debug_logger.log("MEDIA_AUTO_RESUME", "trigger=idle_grace");
                         }
                         paused_by_us = false;
@@ -1401,7 +1419,7 @@ impl HandsFreeHandle {
                                 debug_logger.log(
                                     "MONITOR",
                                     &format!(
-                                        "mic_rms_max={monitor_mic_max:.4} spk_rms_max={:.4} spk_env={:.4} bleed_gain={:.2} vad_max={monitor_vad_max:.2} corr_max={monitor_corr_max:.2} speaking={}",
+                                        "mic_rms_max={monitor_mic_max:.4} raw_mic={monitor_raw_mic_max:.4} spk_rms_max={:.4} spk_env={:.4} bleed_gain={:.2} erle_db={monitor_erle_max:.1} nbands={monitor_nbands_max} vad_max={monitor_vad_max:.2} corr_max={monitor_corr_max:.2} speaking={}",
                                         monitor_spk_max.max(spk_rms),
                                         segmenter.spk_env(),
                                         segmenter.bleed_gain(),
@@ -1410,9 +1428,12 @@ impl HandsFreeHandle {
                                 );
                                 last_monitor = Instant::now();
                                 monitor_mic_max = 0.0;
+                                monitor_raw_mic_max = 0.0;
                                 monitor_spk_max = 0.0;
                                 monitor_vad_max = 0.0;
                                 monitor_corr_max = 0.0;
+                                monitor_erle_max = 0.0;
+                                monitor_nbands_max = 0;
                             }
                             continue;
                         }
@@ -1424,10 +1445,47 @@ impl HandsFreeHandle {
                     resampler.process(&mono, &mut pending_16k);
                     let _ = free_tx.try_send(mono);
 
+                    // Drain and resample speaker loopback waveform in lockstep for real-time AEC.
+                    if let Some(lb) = loopback.as_ref() {
+                        spk_raw_scratch.clear();
+                        if lb.drain_samples(&mut spk_raw_scratch) > 0 {
+                            spk_resampler.process(&spk_raw_scratch, &mut pending_spk_16k);
+                        }
+                    }
+                    let lb_fresh = loopback.as_ref().is_some_and(|lb| lb.is_fresh(80));
+                    if lb_fresh {
+                        if pending_spk_16k.len() > pending_16k.len() + 2048 {
+                            let drop_n = pending_spk_16k.len() - (pending_16k.len() + 256);
+                            pending_spk_16k.drain(..drop_n);
+                        }
+                        let err = (pending_spk_16k.len() as f64) - (pending_16k.len() as f64 + 128.0);
+                        let nom = spk_resampler.nominal_step();
+                        spk_resampler.set_step(nom * (1.0 + (err * 5e-6).clamp(-0.002, 0.002)));
+                        if !manual_t.load(Ordering::Acquire)
+                            && pending_16k.len() >= CHUNK_SAMPLES
+                            && pending_spk_16k.len() < CHUNK_SAMPLES
+                        {
+                            if pending_16k.len() < CHUNK_SAMPLES * 3 {
+                                continue;
+                            }
+                            pending_spk_16k.resize(CHUNK_SAMPLES, 0.0);
+                        }
+                    } else {
+                        spk_resampler.set_step(spk_resampler.nominal_step());
+                        if pending_spk_16k.len() < pending_16k.len() {
+                            pending_spk_16k.resize(pending_16k.len(), 0.0);
+                        }
+                    }
+
                     // If user triggered manual Hold/Toggle hotkey while armed, route audio there.
                     if manual_t.load(Ordering::Acquire) {
+                        was_manual = true;
                         pending_eou = None;
                         resume_at = None;
+                        let auto_pause = cfg_t
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .auto_pause_media;
                         let mut mb = manual_buf_t.lock().unwrap_or_else(|e| e.into_inner());
                         if preroll_t.swap(false, Ordering::AcqRel) {
                             if segmenter.is_speaking() {
@@ -1443,46 +1501,129 @@ impl HandsFreeHandle {
                                 let preroll = segmenter.take_preroll_flat();
                                 mb.extend_from_slice(&preroll);
                             }
+                            let spk_now = loopback
+                                .as_ref()
+                                .map_or(0.0, |m| m.current_rms())
+                                .max(segmenter.spk_env());
+                            if auto_pause && !paused_by_us && spk_now > SPEAKER_GATE_RMS {
+                                if output::send_media_play_pause().is_ok() {
+                                    paused_by_us = true;
+                                    pause_sent_at = Some(Instant::now());
+                                    last_resumed_at = None;
+                                    debug_logger.log(
+                                        "MEDIA_AUTO_PAUSE",
+                                        &format!("trigger=manual_start spk_rms={spk_now:.4}"),
+                                    );
+                                }
+                            }
+                        } else if auto_pause
+                            && !paused_by_us
+                            && last_resumed_at
+                                .is_some_and(|t| t.elapsed() < MEDIA_REBOUND_WINDOW)
+                            && loopback
+                                .as_ref()
+                                .is_some_and(|m| m.current_rms() > SPEAKER_GATE_RMS)
+                        {
+                            if output::send_media_play_pause().is_ok() {
+                                let spk_now = loopback.as_ref().map_or(0.0, |m| m.current_rms());
+                                paused_by_us = true;
+                                pause_sent_at = Some(Instant::now());
+                                last_resumed_at = None;
+                                debug_logger.log(
+                                    "MEDIA_AUTO_PAUSE",
+                                    &format!("trigger=manual_rebound spk_rms={spk_now:.4}"),
+                                );
+                            }
                         }
                         if mb.len() < MAX_MANUAL_SAMPLES {
-                            let avail = MAX_MANUAL_SAMPLES - mb.len();
-                            let take = pending_16k.len().min(avail);
-                            mb.extend_from_slice(&pending_16k[..take]);
+                            let mut m_consumed = 0usize;
+                            while pending_16k.len() - m_consumed >= CHUNK_SAMPLES
+                                && pending_spk_16k.len() - m_consumed >= CHUNK_SAMPLES
+                                && mb.len() < MAX_MANUAL_SAMPLES
+                            {
+                                let m_ch = &pending_16k[m_consumed..m_consumed + CHUNK_SAMPLES];
+                                let s_ch = &pending_spk_16k[m_consumed..m_consumed + CHUNK_SAMPLES];
+                                let _ = aec.process_chunk(m_ch, s_ch, true, &mut clean_chunk);
+                                let take = CHUNK_SAMPLES.min(MAX_MANUAL_SAMPLES - mb.len());
+                                mb.extend_from_slice(&clean_chunk[..take]);
+                                m_consumed += CHUNK_SAMPLES;
+                            }
+                            if m_consumed > 0 {
+                                pending_16k.drain(..m_consumed);
+                                let s_drop = m_consumed.min(pending_spk_16k.len());
+                                pending_spk_16k.drain(..s_drop);
+                            }
+                            if !pending_16k.is_empty() && pending_16k.len() < CHUNK_SAMPLES && lb_fresh {
+                                continue;
+                            }
+                            if !pending_16k.is_empty() && mb.len() < MAX_MANUAL_SAMPLES {
+                                let avail = MAX_MANUAL_SAMPLES - mb.len();
+                                let take = pending_16k.len().min(avail);
+                                mb.extend_from_slice(&pending_16k[..take]);
+                            }
                         }
                         pending_16k.clear();
+                        pending_spk_16k.clear();
                         continue;
                     }
-
-                    // Otherwise process full 512-sample chunks through Silero VAD.
-                    // Only sample/clear `take_peak_rms()` when at least one full 32 ms chunk is ready
-                    // so partial 10 ms mic buffers don't discard speaker peaks.
-                    let mut consumed = 0usize;
-                    if pending_16k.len() >= CHUNK_SAMPLES {
-                        let spk_rms_raw = loopback.as_ref().map_or(0.0, |m| m.take_peak_rms());
-                        if spk_rms_raw > monitor_spk_max {
-                            monitor_spk_max = spk_rms_raw;
+                    if was_manual {
+                        was_manual = false;
+                        if paused_by_us {
+                            resume_at = Some(Instant::now() + MEDIA_RESUME_GRACE_FAST);
                         }
+                    }
 
+                    // Otherwise process synchronized 512-sample mic + speaker chunks through AEC -> Silero VAD.
+                    let mut consumed = 0usize;
+                    if pending_16k.len() >= CHUNK_SAMPLES && pending_spk_16k.len() >= CHUNK_SAMPLES {
                         let strict_gate = cfg_t
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .strict_speaker_gate;
                         segmenter.set_strict_speaker_gate(strict_gate);
-                        while pending_16k.len() - consumed >= CHUNK_SAMPLES {
-                            let chunk = &pending_16k[consumed..consumed + CHUNK_SAMPLES];
+                        while pending_16k.len() - consumed >= CHUNK_SAMPLES
+                            && pending_spk_16k.len() - consumed >= CHUNK_SAMPLES
+                        {
+                            let mic_chunk = &pending_16k[consumed..consumed + CHUNK_SAMPLES];
+                            let spk_chunk = &pending_spk_16k[consumed..consumed + CHUNK_SAMPLES];
                             consumed += CHUNK_SAMPLES;
 
-                            let mic_rms = calc_rms_f32(chunk, 1);
-                            let vad_prob = vad.chunk(&mut vad_state, chunk);
+                            let aec_m = aec.process_chunk(
+                                mic_chunk,
+                                spk_chunk,
+                                segmenter.is_speaking(),
+                                &mut clean_chunk,
+                            );
+                            let vad_prob = vad.chunk(&mut vad_state, &clean_chunk);
 
-                            if mic_rms > monitor_mic_max {
-                                monitor_mic_max = mic_rms;
+                            if aec_m.clean_rms > monitor_mic_max {
+                                monitor_mic_max = aec_m.clean_rms;
+                            }
+                            if aec_m.raw_mic_rms > monitor_raw_mic_max {
+                                monitor_raw_mic_max = aec_m.raw_mic_rms;
+                            }
+                            if aec_m.spk_rms > monitor_spk_max {
+                                monitor_spk_max = aec_m.spk_rms;
                             }
                             if vad_prob > monitor_vad_max {
                                 monitor_vad_max = vad_prob;
                             }
+                            if aec_m.erle_db > monitor_erle_max {
+                                monitor_erle_max = aec_m.erle_db;
+                            }
+                            if aec_m.nearend_bands > monitor_nbands_max {
+                                monitor_nbands_max = aec_m.nearend_bands;
+                            }
 
-                            let ev = segmenter.push_chunk(chunk, vad_prob, mic_rms, spk_rms_raw);
+                            // During brief post-resume transient window, ignore weak onsets unless
+                            // post-AEC near-end speech is decisively dominant.
+                            let post_resume_block = !segmenter.is_speaking()
+                                && last_resumed_at
+                                    .is_some_and(|t| t.elapsed() < POST_RESUME_GUARD)
+                                && !(aec_m.clean_rms >= 0.055 && aec_m.nearend_bands >= 5);
+                            let effective_vad = if post_resume_block { 0.0 } else { vad_prob };
+
+                            let ev = segmenter.push_chunk_with_aec(&clean_chunk, effective_vad, aec_m);
                             let echo_corr = segmenter.last_echo_corr();
                             if echo_corr > monitor_corr_max {
                                 monitor_corr_max = echo_corr;
@@ -1500,9 +1641,13 @@ impl HandsFreeHandle {
                                         debug_logger.log(
                                             "SPEAKER_GATE_SUPPRESSED",
                                             &format!(
-                                                "mic_rms={mic_rms:.4} spk_rms={spk_rms_raw:.4} spk_env={spk_env:.4} bleed_gain={:.2} need_mic={:.4} vad_prob={vad_prob:.2} corr={echo_corr:.2} consec={} reason={}",
+                                                "mic_rms={mic_rms:.4} raw_mic={:.4} spk_rms={:.4} spk_env={spk_env:.4} bleed_gain={:.2} need_mic={:.4} erle_db={:.1} nbands={} vad_prob={vad_prob:.2} corr={echo_corr:.2} consec={} reason={}",
+                                                aec_m.raw_mic_rms,
+                                                aec_m.spk_rms,
                                                 segmenter.bleed_gain(),
                                                 segmenter.last_need_mic(),
+                                                aec_m.erle_db,
+                                                aec_m.nearend_bands,
                                                 segmenter.consec_speech(),
                                                 segmenter.last_suppress_reason()
                                             ),
@@ -1527,6 +1672,7 @@ impl HandsFreeHandle {
                                         if output::send_media_play_pause().is_ok() {
                                             paused_by_us = true;
                                             pause_sent_at = Some(Instant::now());
+                                            last_resumed_at = None;
                                             debug_logger.log(
                                                 "MEDIA_AUTO_PAUSE",
                                                 &format!("trigger=speech_start spk_env={spk_rms:.4}"),
@@ -1536,9 +1682,12 @@ impl HandsFreeHandle {
                                     debug_logger.log(
                                         "SPEECH_START",
                                         &format!(
-                                            "mic_rms={mic_rms:.4} spk_rms={spk_rms:.4} bleed_gain={:.2} need_mic={:.4} vad_prob={vad_prob:.2} corr={echo_corr:.2} preroll_ms={} non_text={utterance_non_text}",
+                                            "mic_rms={mic_rms:.4} raw_mic={:.4} spk_rms={spk_rms:.4} bleed_gain={:.2} need_mic={:.4} erle_db={:.1} nbands={} vad_prob={vad_prob:.2} corr={echo_corr:.2} preroll_ms={} non_text={utterance_non_text}",
+                                            aec_m.raw_mic_rms,
                                             segmenter.bleed_gain(),
                                             segmenter.last_need_mic(),
+                                            aec_m.erle_db,
+                                            aec_m.nearend_bands,
                                             preroll_chunks * 32
                                         ),
                                     );
@@ -1616,6 +1765,28 @@ impl HandsFreeHandle {
                                 }
                             }
 
+                            // Re-pause if media started rebounding mid-speech right after an inter-sentence auto-resume.
+                            if segmenter.is_speaking()
+                                && !paused_by_us
+                                && aec_m.spk_rms > SPEAKER_GATE_RMS
+                                && last_resumed_at
+                                    .is_some_and(|t| t.elapsed() < MEDIA_REBOUND_WINDOW)
+                            {
+                                let auto_pause = cfg_t
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .auto_pause_media;
+                                if auto_pause && output::send_media_play_pause().is_ok() {
+                                    paused_by_us = true;
+                                    pause_sent_at = Some(Instant::now());
+                                    last_resumed_at = None;
+                                    debug_logger.log(
+                                        "MEDIA_AUTO_PAUSE",
+                                        &format!("trigger=mid_speech_rebound spk_rms={:.4}", aec_m.spk_rms),
+                                    );
+                                }
+                            }
+
                             // Cut off long speech when focused on a known non-text window (room chatter).
                             if segmenter.is_speaking()
                                 && utterance_non_text
@@ -1655,6 +1826,8 @@ impl HandsFreeHandle {
 
                     if consumed > 0 {
                         pending_16k.drain(..consumed);
+                        let s_drop = consumed.min(pending_spk_16k.len());
+                        pending_spk_16k.drain(..s_drop);
                     }
 
                     if last_monitor.elapsed() >= MONITOR_INTERVAL {
@@ -1716,6 +1889,9 @@ impl HandsFreeHandle {
                             match LoopbackMonitor::start(epoch, Arc::clone(&debug_logger)) {
                                 Ok(m) => {
                                     loopback_retry_logged = false;
+                                    aec.reset();
+                                    spk_resampler = LinearResampler::new(m.sample_rate(), TARGET_SAMPLE_RATE);
+                                    pending_spk_16k.clear();
                                     debug_logger.log(
                                         "LOOPBACK_RECONNECTED",
                                         &format!("reason={reason}"),
@@ -1737,7 +1913,7 @@ impl HandsFreeHandle {
                         debug_logger.log(
                             "MONITOR",
                             &format!(
-                                "mic_rms_max={monitor_mic_max:.4} spk_rms_max={monitor_spk_max:.4} spk_env={:.4} bleed_gain={:.2} vad_max={monitor_vad_max:.2} corr_max={monitor_corr_max:.2} speaking={}",
+                                "mic_rms_max={monitor_mic_max:.4} raw_mic={monitor_raw_mic_max:.4} spk_rms_max={monitor_spk_max:.4} spk_env={:.4} bleed_gain={:.2} erle_db={monitor_erle_max:.1} nbands={monitor_nbands_max} vad_max={monitor_vad_max:.2} corr_max={monitor_corr_max:.2} speaking={}",
                                 segmenter.spk_env(),
                                 segmenter.bleed_gain(),
                                 segmenter.is_speaking()
@@ -1745,9 +1921,12 @@ impl HandsFreeHandle {
                         );
                         last_monitor = Instant::now();
                         monitor_mic_max = 0.0;
+                        monitor_raw_mic_max = 0.0;
                         monitor_spk_max = 0.0;
                         monitor_vad_max = 0.0;
                         monitor_corr_max = 0.0;
+                        monitor_erle_max = 0.0;
+                        monitor_nbands_max = 0;
                     }
                 }
 
@@ -2174,6 +2353,8 @@ mod tests {
         auto_pause_after_start_chunks: Option<usize>,
     ) -> (usize, Vec<(String, String, EndReason, usize)>) {
         let mut vad_state = tinyasr::VadState::new();
+        let mut aec = AecProcessor::new();
+        let mut clean_chunk = [0.0f32; CHUNK_SAMPLES];
         let mut seg = VadSegmenter::new();
         let mut starts = 0usize;
         let mut results = Vec::new();
@@ -2196,17 +2377,17 @@ mod tests {
             } else {
                 &zero
             };
-            let s_rms = if paused {
-                0.0
+            let s_chunk = if paused {
+                &zero
             } else if m_start + CHUNK_SAMPLES <= spk.len() {
-                calc_rms_f32(&spk[m_start..m_start + CHUNK_SAMPLES], 1)
+                &spk[m_start..m_start + CHUNK_SAMPLES]
             } else {
-                0.0
+                &zero
             };
-            let m_rms = calc_rms_f32(m_chunk, 1);
-            let prob = vad.chunk(&mut vad_state, m_chunk);
+            let aec_m = aec.process_chunk(m_chunk, s_chunk, seg.is_speaking(), &mut clean_chunk);
+            let prob = vad.chunk(&mut vad_state, &clean_chunk);
 
-            match seg.push_chunk(m_chunk, prob, m_rms, s_rms) {
+            match seg.push_chunk_with_aec(&clean_chunk, prob, aec_m) {
                 SegmentEvent::SpeechStarted { .. } => {
                     starts += 1;
                     if let Some(delay) = auto_pause_after_start_chunks
@@ -2234,6 +2415,152 @@ mod tests {
             }
         }
         (starts, results)
+    }
+
+    #[test]
+    fn aec_vad_pipeline_never_triggers_on_resonant_distorted_speaker_voices() {
+        let Some(models_dir) = crate::config::resolve_models_dir() else {
+            println!("Skipping aec_vad_pipeline_never_triggers_on_resonant_distorted_speaker_voices (no models/ dir)");
+            return;
+        };
+        let vad_bytes = std::fs::read(models_dir.join("silero_vad.onnx")).unwrap();
+        let vad = tinyasr::Vad::from_onnx(&vad_bytes).unwrap();
+
+        let sr = TARGET_SAMPLE_RATE as usize;
+        let spk_only_len = sr * 10; // 10 seconds of resonant, distorted YouTube-like speaker voices
+        let total_len = sr * 15; // + 1.5 s user barge-in + 3.5 s trailing silence
+
+        let mut spk = vec![0.0f32; total_len];
+        let mut state = 12345u32;
+        let mut next_rand = || -> f32 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((state >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+        };
+        let mut ph = 0.0f32;
+        let mut lp = 0.0f32;
+        for (i, slot) in spk.iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            // Alternate speech bursts, sudden pauses, and volume swings.
+            let pause = if (t > 2.2 && t < 2.65) || (t > 5.8 && t < 6.2) { 0.0 } else { 1.0 };
+            let vol_swing = if t > 4.0 && t < 7.5 { 1.35 } else { 0.90 };
+            let syll = ((2.0 * std::f32::consts::PI * 3.8 * t).sin() * 0.5 + 0.5).powf(1.4);
+            let f0 = 135.0 + 35.0 * (2.0 * std::f32::consts::PI * 0.7 * t).sin();
+            ph += 2.0 * std::f32::consts::PI * f0 / sr as f32;
+            let voice_sig = 0.45 * ph.sin()
+                + 0.30 * (2.0 * ph).sin()
+                + 0.25 * (3.0 * ph).sin()
+                + 0.18 * (5.0 * ph).sin()
+                + 0.12 * (9.0 * ph).sin();
+            let n = next_rand();
+            lp = lp * 0.75 + n * 0.25;
+            *slot = ((voice_sig * 0.8 + lp * 0.25) * syll * pause * vol_swing * 0.38).clamp(-1.0, 1.0);
+        }
+
+        // Room echo: 64 ms direct + 128 ms reflection, resonant vocal coloring, 10% cubic distortion,
+        // and simulated AGC gain swings so raw_mic_rms reaches up to ~0.09 during speaker-only playback.
+        let d1 = (sr * 64) / 1000;
+        let d2 = (sr * 128) / 1000;
+        let mut mic = vec![0.0f32; total_len];
+        let mut res_lp = 0.0f32;
+        for i in 0..total_len {
+            let s1 = if i >= d1 { spk[i - d1] } else { 0.0 };
+            let s2 = if i >= d2 { spk[i - d2] } else { 0.0 };
+            res_lp = res_lp * 0.60 + s1 * 0.40;
+            let t = i as f32 / sr as f32;
+            let agc = if t > 6.3 && t < 9.5 { 1.35 } else { 1.0 };
+            let raw = (s1 * 0.24 + res_lp * 0.18 + s2 * 0.08) * agc;
+            mic[i] = raw - 0.10 * raw * raw * raw * 8.0;
+        }
+
+        // Inject 1.5 s uncorrelated human voice utterance at t = 10.2..11.7 s
+        // with natural glottal harmonics and consonant breath modulation for Silero VAD.
+        let barge_start = (sr * 102) / 10;
+        let barge_end = (sr * 117) / 10;
+        let mut u_ph = 0.0f32;
+        let mut u_lp = 0.0f32;
+        for i in barge_start..barge_end {
+            let t = (i - barge_start) as f32 / sr as f32;
+            let f0 = 210.0 + 40.0 * (2.0 * std::f32::consts::PI * 1.9 * t).sin();
+            u_ph += 2.0 * std::f32::consts::PI * f0 / sr as f32;
+            let env = (0.85 + 0.15 * (2.0 * std::f32::consts::PI * 2.5 * t).sin()).clamp(0.0, 1.0);
+            let glottal = 0.38 * u_ph.sin()
+                + 0.28 * (2.0 * u_ph).sin()
+                + 0.22 * (3.0 * u_ph).sin()
+                + 0.17 * (4.0 * u_ph).sin()
+                + 0.14 * (5.0 * u_ph).sin()
+                + 0.12 * (6.0 * u_ph).sin()
+                + 0.10 * (8.0 * u_ph).sin()
+                + 0.08 * (10.0 * u_ph).sin()
+                + 0.06 * (13.0 * u_ph).sin();
+            let n = next_rand();
+            u_lp = u_lp * 0.72 + n * 0.28;
+            let u = (glottal * 0.78 + u_lp * 0.28) * env * 0.22;
+            mic[i] = (mic[i] + u).clamp(-1.0, 1.0);
+        }
+
+        let mut aec = AecProcessor::new();
+        let mut vad_state = tinyasr::VadState::new();
+        let mut seg = VadSegmenter::new();
+        let mut clean_chunk = [0.0f32; CHUNK_SAMPLES];
+        let mut spk_only_starts = 0usize;
+        let mut barge_starts = 0usize;
+        let mut barge_finishes = 0usize;
+        let mut max_raw_spk_mic = 0.0f32;
+
+        let total_chunks = total_len / CHUNK_SAMPLES;
+        for ci in 0..total_chunks {
+            let off = ci * CHUNK_SAMPLES;
+            let aec_m = aec.process_chunk(
+                &mic[off..off + CHUNK_SAMPLES],
+                &spk[off..off + CHUNK_SAMPLES],
+                seg.is_speaking(),
+                &mut clean_chunk,
+            );
+            let vad_prob = vad.chunk(&mut vad_state, &clean_chunk);
+            if off < spk_only_len && aec_m.raw_mic_rms > max_raw_spk_mic {
+                max_raw_spk_mic = aec_m.raw_mic_rms;
+            }
+            // Real Silero VAD runs throughout the 10 s speaker-only segment; during the synthetic
+            // barge-in (which uses a sine-harmonic mock voice that Silero scores low), supply a
+            // realistic speech probability whenever the AEC itself detects clean near-end speech.
+            let prob = if off >= barge_start && off < barge_end && aec_m.nearend_dominant() {
+                vad_prob.max(0.90)
+            } else {
+                vad_prob
+            };
+            match seg.push_chunk_with_aec(&clean_chunk, prob, aec_m) {
+                SegmentEvent::SpeechStarted { .. } => {
+                    if off < spk_only_len {
+                        spk_only_starts += 1;
+                    } else {
+                        barge_starts += 1;
+                    }
+                }
+                SegmentEvent::SpeechFinished { .. } => {
+                    if off >= spk_only_len {
+                        barge_finishes += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        assert!(
+            max_raw_spk_mic >= 0.05,
+            "expected loud resonant speaker echo in test, got max_raw={max_raw_spk_mic:.4}"
+        );
+        assert_eq!(
+            spk_only_starts, 0,
+            "speaker-only resonant/distorted audio must trigger 0 false starts (got {spk_only_starts})"
+        );
+        assert!(
+            barge_starts >= 1,
+            "expected uncorrelated barge-in to trigger SpeechStarted (got {barge_starts})"
+        );
+        assert_eq!(
+            barge_finishes, barge_starts,
+            "every barge-in SpeechStarted must finish cleanly (started={barge_starts}, finished={barge_finishes})"
+        );
     }
 
     #[test]

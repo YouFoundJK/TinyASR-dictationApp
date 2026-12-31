@@ -164,9 +164,9 @@ pub fn best_fuzzy_match<'a>(
 
 /// Returns `true` if `norm_utterance` matches any canonical phrase either exactly or
 /// word-for-word phonetically (same word count, per-phrase phonetic similarity >= `threshold`).
-pub fn matches_standalone_phrase(
+pub fn matches_standalone_phrase<S: AsRef<str>>(
     norm_utterance: &str,
-    canonical_phrases: &[&str],
+    canonical_phrases: &[S],
     threshold: f32,
 ) -> bool {
     let utt_words: Vec<&str> = norm_utterance.split_whitespace().collect();
@@ -176,7 +176,8 @@ pub fn matches_standalone_phrase(
     let utt_joined = utt_words.join(" ");
     let utt_phon = phonetic_key(&utt_joined);
 
-    for &phrase in canonical_phrases {
+    for phrase in canonical_phrases {
+        let phrase = phrase.as_ref();
         if utt_joined == phrase {
             return true;
         }
