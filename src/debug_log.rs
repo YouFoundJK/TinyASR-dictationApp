@@ -116,12 +116,7 @@ impl DebugLogger {
     }
 
     pub fn default_path() -> PathBuf {
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(dir) = exe.parent()
-        {
-            return dir.join(LOG_FILE_NAME);
-        }
-        PathBuf::from(LOG_FILE_NAME)
+        crate::win_util::exe_sibling_path(LOG_FILE_NAME)
     }
 
     #[inline]

@@ -6,7 +6,12 @@
 //!
 //! Intentionally avoids common everyday words like "task" to prevent false triggers.
 
+#[cfg(test)]
 pub fn format_text(input: &str) -> String {
+    format_text_with_context(input, true)
+}
+
+pub fn format_text_with_context(input: &str, capitalize_start: bool) -> String {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -14,8 +19,38 @@ pub fn format_text(input: &str) -> String {
 
     let cleaned = cleanup_fillers_and_stutters(trimmed);
     let applied = apply_voice_commands(&cleaned);
-    let cased = polish_spacing_and_casing(&applied);
+    let cased = polish_spacing_and_casing(&applied, capitalize_start);
     cased.trim_matches([' ', '\t', '\r']).to_string()
+}
+
+/// Lowercases a single-initial-capital leading word when continuing an open mid-sentence clause,
+/// while preserving `"I"` / `"I'm"` / `"I've"` / `"I'll"` / `"I'd"` and multi-uppercase acronyms.
+pub fn lowercase_continuation_lead(s: &mut String) {
+    let trimmed_len = s.len() - s.trim_start().len();
+    let rest = &s[trimmed_len..];
+    let first_token = rest
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '.' | ';' | ':' | '!' | '?'))
+        .next()
+        .unwrap_or("");
+    if first_token.is_empty() {
+        return;
+    }
+    let mut chars = first_token.chars();
+    let Some(first) = chars.next() else {
+        return;
+    };
+    if !first.is_ascii_uppercase() {
+        return;
+    }
+    let bare = first_token.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '\'');
+    if matches!(bare, "I" | "I'm" | "I've" | "I'll" | "I'd") {
+        return;
+    }
+    if chars.any(|c| c.is_ascii_uppercase()) {
+        return;
+    }
+    let lower = first.to_ascii_lowercase();
+    s.replace_range(trimmed_len..trimmed_len + first.len_utf8(), &lower.to_string());
 }
 
 fn is_word_char(c: char) -> bool {
@@ -37,8 +72,9 @@ fn cleanup_fillers_and_stutters(input: &str) -> String {
             continue;
         }
 
-        // Collapse immediate stutter duplicates (e.g. "the the", "I I").
+        // Collapse immediate stutter duplicates (e.g. "the the", "I I"), except "dot" (for "dot dot dot").
         if !bare.is_empty()
+            && bare != "dot"
             && bare.chars().all(|c| c.is_ascii_alphabetic())
             && prev_bare.as_deref() == Some(bare.as_str())
         {
@@ -426,9 +462,9 @@ fn apply_voice_commands(input: &str) -> String {
     out
 }
 
-fn polish_spacing_and_casing(input: &str) -> String {
+fn polish_spacing_and_casing(input: &str, capitalize_start: bool) -> String {
     let mut lines: Vec<String> = Vec::new();
-    for line in input.split('\n') {
+    for (line_idx, line) in input.split('\n').enumerate() {
         let mut s = String::with_capacity(line.len());
         let mut prev_space = false;
         for ch in line.trim().chars() {
@@ -450,6 +486,15 @@ fn polish_spacing_and_casing(input: &str) -> String {
         }
 
         // Auto-capitalize the first ASCII letter of a line or right after `- `, `- [ ] `, `1. `.
+        let is_list_item = s.starts_with("- [ ] ")
+            || s.starts_with("- ")
+            || s.find(". ")
+                .is_some_and(|dp| dp > 0 && s[..dp].chars().all(|c| c.is_ascii_digit()));
+        if line_idx == 0 && !capitalize_start && !is_list_item {
+            lowercase_continuation_lead(&mut s);
+            lines.push(s);
+            continue;
+        }
         let cap_idx = if s.starts_with("- [ ] ") {
             Some(6)
         } else if s.starts_with("- ") {
@@ -567,5 +612,22 @@ mod tests {
             format_text("He said open quote hello world close quote open paren quietly close paren"),
             "He said \"hello world\" (quietly)"
         );
+    }
+
+    #[test]
+    fn mid_sentence_continuation_lowercases_lead_but_keeps_i_and_acronyms() {
+        assert_eq!(
+            format_text_with_context("Transcribing it.", false),
+            "transcribing it."
+        );
+        assert_eq!(
+            format_text_with_context("I think CPU is fast.", false),
+            "I think CPU is fast."
+        );
+        assert_eq!(
+            format_text_with_context("CPU is fast.", false),
+            "CPU is fast."
+        );
+        assert_eq!(format_text("Wait dot dot dot yes"), "Wait... yes");
     }
 }

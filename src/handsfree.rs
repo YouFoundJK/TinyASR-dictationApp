@@ -24,6 +24,7 @@ pub const CHUNK_SAMPLES: usize = 512; // 32 ms @ 16 kHz (Silero VAD frame size)
 pub const PREROLL_CHUNKS: usize = 25; // ~800 ms: preserves soft-onset words like "number one" over speakers
 pub const VAD_START_PROB: f32 = 0.55;
 pub const VAD_CONT_PROB: f32 = 0.35;
+const VAD_CONT_QUIET_PROB: f32 = 0.28;
 pub const START_CONSEC_CHUNKS: usize = 2; // 64 ms debounce when speakers are silent
 const START_CONSEC_SPEAKER_CHUNKS: usize = 6; // 192 ms sustained speech over active speakers
 pub const MIC_RMS_GATE: f32 = 0.005;
@@ -54,14 +55,17 @@ const CORR_MAX_LAG: usize = 6;
 const CORR_ECHO_THRESHOLD: f32 = 0.85;
 pub const SILENCE_PROBE_CHUNKS: usize = 22; // ~704 ms: ask EOU head at first natural pause
 pub const SILENCE_REPROBE_CHUNKS: usize = 40; // ~1.28 s: re-check EOU if first pause was unfinished
+pub const SILENCE_THIRD_PROBE_CHUNKS: usize = 68; // ~2.18 s: third EOU check during long thinking pause
 pub const SILENCE_FALLBACK_CHUNKS: usize = 45; // ~1.44 s: fallback when EOU head unavailable/busy
-pub const SILENCE_MAX_CHUNKS: usize = 62; // ~1.98 s: patient cap for mid-sentence breaths
+pub const SILENCE_MAX_CHUNKS: usize = 100; // ~3.20 s: patient cap when EOU says mid-sentence
 pub const EOU_FINISH_THRESHOLD: f32 = 0.72;
 pub const EOU_REPROBE_THRESHOLD: f32 = 0.45;
 const EOU_WINDOW_SAMPLES: usize = TARGET_SAMPLE_RATE as usize * 10;
 pub const TRAILING_KEEP_CHUNKS: usize = 15; // ~480 ms: preserve softening final syllables
 pub const MIN_SPEECH_CHUNKS: usize = 8; // ~256 ms: keep short 2-word commands like "number one"
-pub const MAX_UTTERANCE_CHUNKS: usize = 781; // ~25.0 s
+pub const SOFT_MAX_UTTERANCE_CHUNKS: usize = 1875; // ~60.0 s: split at next >= 256 ms word gap
+const SOFT_SPLIT_SILENCE_CHUNKS: usize = 8; // ~256 ms natural inter-word breath
+pub const MAX_UTTERANCE_CHUNKS: usize = 2812; // ~90.0 s: hard safety ceiling
 const MAX_MANUAL_SAMPLES: usize = TARGET_SAMPLE_RATE as usize * 300; // 5 min safety cap
 const MAX_PENDING_HF_JOBS: usize = 2;
 const NON_INPUT_MAX_CHUNKS: usize = 156; // ~5.0 s max utterance when focused on a known non-text window
@@ -233,6 +237,8 @@ pub struct VadSegmenter {
     eou_unfinished: bool,
     probed_first: bool,
     probed_second: bool,
+    probed_third: bool,
+    probe_epoch: u64,
     spk_history: VecDeque<f32>,
     mic_env_hist: VecDeque<f32>,
     spk_env_hist: VecDeque<f32>,
@@ -258,6 +264,8 @@ impl VadSegmenter {
             eou_unfinished: false,
             probed_first: false,
             probed_second: false,
+            probed_third: false,
+            probe_epoch: 0,
             spk_history: VecDeque::with_capacity(SPK_ENV_CHUNKS),
             mic_env_hist: VecDeque::with_capacity(CORR_WINDOW),
             spk_env_hist: VecDeque::with_capacity(CORR_WINDOW + CORR_MAX_LAG),
@@ -381,6 +389,14 @@ impl VadSegmenter {
         self.total_chunks
     }
 
+    pub fn silence_chunks(&self) -> usize {
+        self.silence_chunks
+    }
+
+    pub fn probe_epoch(&self) -> u64 {
+        self.probe_epoch
+    }
+
     pub fn bleed_gain(&self) -> f32 {
         self.bleed_gain
     }
@@ -407,12 +423,21 @@ impl VadSegmenter {
         self.eou_unfinished = false;
         self.probed_first = false;
         self.probed_second = false;
+        self.probed_third = false;
+        self.probe_epoch = self.probe_epoch.wrapping_add(1);
         self.consec_cont_speech = 0;
         self.speech_buf.clear();
     }
 
+    pub fn apply_eou_for_epoch(&mut self, epoch: u64, prob: Option<f32>) -> SegmentEvent {
+        if epoch != self.probe_epoch {
+            return SegmentEvent::None;
+        }
+        self.apply_eou(prob)
+    }
+
     pub fn apply_eou(&mut self, prob: Option<f32>) -> SegmentEvent {
-        if !self.speaking {
+        if !self.speaking || !self.probed_first || self.silence_chunks < SILENCE_PROBE_CHUNKS {
             return SegmentEvent::None;
         }
         let threshold = if self.probed_second {
@@ -443,12 +468,23 @@ impl VadSegmenter {
                 vad_peak,
             };
         }
+        // Carry the unvoiced post-speech tail (starting 192 ms after last voiced frame) into
+        // the next segment's preroll so rapid back-to-back clauses never lose consonant onsets.
+        let unvoiced_after_guard = self.silence_chunks.saturating_sub(6);
+        let carry_chunks = unvoiced_after_guard.min(PREROLL_CHUNKS);
+        let carry_samples = carry_chunks * CHUNK_SAMPLES;
+        let carry_start = self.speech_buf.len().saturating_sub(carry_samples);
+        let carry_tail = self.speech_buf[carry_start..].to_vec();
+
         let trim_chunks = self.silence_chunks.saturating_sub(TRAILING_KEEP_CHUNKS);
         let trim_samples = trim_chunks * CHUNK_SAMPLES;
         let keep = self.speech_buf.len().saturating_sub(trim_samples);
         self.speech_buf.truncate(keep);
         let audio = std::mem::take(&mut self.speech_buf);
         self.reset();
+        for ch in carry_tail.chunks_exact(CHUNK_SAMPLES) {
+            self.push_preroll(ch);
+        }
         SegmentEvent::SpeechFinished {
             audio,
             reason,
@@ -483,6 +519,7 @@ impl VadSegmenter {
         self.preroll.push_back(slot);
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn push_chunk(
         &mut self,
         chunk: &[f32],
@@ -631,6 +668,7 @@ impl VadSegmenter {
                     self.silence_chunks = 0;
                     self.consec_cont_speech = 0;
                     self.active_speech_chunks = self.consec_speech;
+                    self.probe_epoch = self.probe_epoch.wrapping_add(1);
                     self.vad_peak = vad_prob;
                     self.speech_buf.clear();
 
@@ -671,11 +709,15 @@ impl VadSegmenter {
                     && m.clean_rms >= MIC_RMS_GATE * 0.8
                     && m.clean_rms >= m.raw_mic_rms * 0.35
             } else {
-                vad_prob >= VAD_CONT_PROB && mic_rms >= MIC_RMS_GATE * 0.6
+                vad_prob >= VAD_CONT_QUIET_PROB && mic_rms >= MIC_RMS_GATE * 0.5
             }
         } else {
             let speaker_bleed_only = speaker_active && mic_rms < spk_env * bleed_thresh;
-            !speaker_bleed_only && vad_prob >= VAD_CONT_PROB && mic_rms >= MIC_RMS_GATE * 0.6
+            if speaker_active {
+                !speaker_bleed_only && vad_prob >= VAD_CONT_PROB && mic_rms >= MIC_RMS_GATE * 0.6
+            } else {
+                vad_prob >= VAD_CONT_QUIET_PROB && mic_rms >= MIC_RMS_GATE * 0.5
+            }
         };
         if frame_is_speech {
             if speaker_active {
@@ -685,6 +727,8 @@ impl VadSegmenter {
                     self.eou_unfinished = false;
                     self.probed_first = false;
                     self.probed_second = false;
+                    self.probed_third = false;
+                    self.probe_epoch = self.probe_epoch.wrapping_add(1);
                     self.active_speech_chunks += 1;
                 } else {
                     self.silence_chunks += 1;
@@ -695,6 +739,8 @@ impl VadSegmenter {
                 self.eou_unfinished = false;
                 self.probed_first = false;
                 self.probed_second = false;
+                self.probed_third = false;
+                self.probe_epoch = self.probe_epoch.wrapping_add(1);
                 self.active_speech_chunks += 1;
             }
         } else {
@@ -702,11 +748,23 @@ impl VadSegmenter {
             self.silence_chunks += 1;
         }
 
+        if self.total_chunks >= SOFT_MAX_UTTERANCE_CHUNKS
+            && self.silence_chunks >= SOFT_SPLIT_SILENCE_CHUNKS
+        {
+            return self.finish_now(EndReason::MaxDuration);
+        }
+
         if self.total_chunks >= MAX_UTTERANCE_CHUNKS {
+            let carry_samples = 10 * CHUNK_SAMPLES;
+            let carry_start = self.speech_buf.len().saturating_sub(carry_samples);
+            let carry_tail = self.speech_buf[carry_start..].to_vec();
             let audio = std::mem::take(&mut self.speech_buf);
             let active_chunks = self.active_speech_chunks;
             let vad_peak = self.vad_peak;
             self.reset();
+            for ch in carry_tail.chunks_exact(CHUNK_SAMPLES) {
+                self.push_preroll(ch);
+            }
             return SegmentEvent::SpeechFinished {
                 audio,
                 reason: EndReason::MaxDuration,
@@ -730,12 +788,17 @@ impl VadSegmenter {
             let should_probe = (!self.probed_first && self.silence_chunks >= SILENCE_PROBE_CHUNKS)
                 || (self.eou_unfinished
                     && !self.probed_second
-                    && self.silence_chunks >= SILENCE_REPROBE_CHUNKS);
+                    && self.silence_chunks >= SILENCE_REPROBE_CHUNKS)
+                || (self.eou_unfinished
+                    && !self.probed_third
+                    && self.silence_chunks >= SILENCE_THIRD_PROBE_CHUNKS);
             if should_probe {
                 if !self.probed_first {
                     self.probed_first = true;
-                } else {
+                } else if !self.probed_second {
                     self.probed_second = true;
+                } else {
+                    self.probed_third = true;
                 }
                 let start = self.speech_buf.len().saturating_sub(EOU_WINDOW_SAMPLES);
                 return SegmentEvent::PauseProbe {
@@ -891,6 +954,7 @@ impl LoopbackMonitor {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn calc_rms_f32(data: &[f32], channels: usize) -> f32 {
     if data.is_empty() {
         return 0.0;
@@ -1212,7 +1276,7 @@ impl HandsFreeHandle {
                 let mut vad_state = tinyasr::VadState::new();
                 let mut segmenter = VadSegmenter::new();
                 let mut pending_16k: Vec<f32> = Vec::with_capacity(CHUNK_SAMPLES * 4);
-                let mut pending_eou: Option<mpsc::Receiver<Option<f32>>> = None;
+                let mut pending_eou: Option<(u64, mpsc::Receiver<Option<f32>>)> = None;
                 let mut last_monitor = Instant::now();
                 let mut last_suppress_log = Instant::now() - SUPPRESS_LOG_COOLDOWN;
                 let mut last_activity = Instant::now();
@@ -1358,86 +1422,94 @@ impl HandsFreeHandle {
                         paused_by_us = false;
                     }
 
-                    // Non-blocking poll for any in-flight neural End-of-Turn check.
-                    if let Some(rx) = pending_eou.as_ref() {
-                        match rx.try_recv() {
-                            Ok(prob) => {
-                                pending_eou = None;
-                                match segmenter.apply_eou(prob) {
-                                    SegmentEvent::SpeechFinished {
-                                        audio,
-                                        reason,
-                                        active_chunks,
-                                        vad_peak,
-                                        reprobed,
-                                    } => {
-                                        if paused_by_us {
-                                            let grace = if reason == EndReason::EouFinished && !reprobed {
-                                                MEDIA_RESUME_GRACE_FAST
-                                            } else {
-                                                MEDIA_RESUME_GRACE_PATIENT
-                                            };
-                                            resume_at = Some(Instant::now() + grace);
+                    // Drain already-queued mic audio BEFORE polling any in-flight EOU result so
+                    // resumed speech cancels stale probes instead of getting sliced mid-syllable.
+                    let mono = match audio_rx.try_recv() {
+                        Ok(buf) => buf,
+                        Err(mpsc::TryRecvError::Disconnected) => break,
+                        Err(mpsc::TryRecvError::Empty) => {
+                            if let Some((probe_epoch, rx)) = pending_eou.as_ref() {
+                                let probe_epoch = *probe_epoch;
+                                match rx.try_recv() {
+                                    Ok(prob) => {
+                                        pending_eou = None;
+                                        match segmenter.apply_eou_for_epoch(probe_epoch, prob) {
+                                            SegmentEvent::SpeechFinished {
+                                                audio,
+                                                reason,
+                                                active_chunks,
+                                                vad_peak,
+                                                reprobed,
+                                            } => {
+                                                if paused_by_us {
+                                                    let grace = if reason == EndReason::EouFinished && !reprobed {
+                                                        MEDIA_RESUME_GRACE_FAST
+                                                    } else {
+                                                        MEDIA_RESUME_GRACE_PATIENT
+                                                    };
+                                                    resume_at = Some(Instant::now() + grace);
+                                                }
+                                                dispatch_finished(audio, reason, active_chunks, vad_peak, utterance_non_text);
+                                                utterance_non_text = false;
+                                            }
+                                            SegmentEvent::DroppedTooShort {
+                                                active_chunks,
+                                                vad_peak,
+                                            } => {
+                                                if paused_by_us {
+                                                    resume_at = Some(Instant::now() + MEDIA_RESUME_GRACE_FAST);
+                                                }
+                                                debug_logger.log(
+                                                    "SPEECH_DROPPED",
+                                                    &format!(
+                                                        "reason=too_short active_ms={} vad_peak={vad_peak:.2}",
+                                                        active_chunks * 32
+                                                    ),
+                                                );
+                                                post_hf_state(
+                                                    notify_hwnd.load(Ordering::Acquire),
+                                                    HF_STATE_SPEECH_END,
+                                                    0,
+                                                );
+                                            }
+                                            _ => {}
                                         }
-                                        dispatch_finished(audio, reason, active_chunks, vad_peak, utterance_non_text);
-                                        utterance_non_text = false;
                                     }
-                                    SegmentEvent::DroppedTooShort {
-                                        active_chunks,
-                                        vad_peak,
-                                    } => {
-                                        if paused_by_us {
-                                            resume_at = Some(Instant::now() + MEDIA_RESUME_GRACE_FAST);
-                                        }
-                                        debug_logger.log(
-                                            "SPEECH_DROPPED",
-                                            &format!(
-                                                "reason=too_short active_ms={} vad_peak={vad_peak:.2}",
-                                                active_chunks * 32
-                                            ),
-                                        );
-                                        post_hf_state(
-                                            notify_hwnd.load(Ordering::Acquire),
-                                            HF_STATE_SPEECH_END,
-                                            0,
-                                        );
+                                    Err(mpsc::TryRecvError::Disconnected) => {
+                                        pending_eou = None;
                                     }
-                                    _ => {}
+                                    Err(mpsc::TryRecvError::Empty) => {}
                                 }
                             }
-                            Err(mpsc::TryRecvError::Disconnected) => {
-                                pending_eou = None;
+                            match audio_rx.recv_timeout(Duration::from_millis(50)) {
+                                Ok(buf) => buf,
+                                Err(RecvTimeoutError::Timeout) => {
+                                    if last_monitor.elapsed() >= MONITOR_INTERVAL {
+                                        let spk_rms = loopback.as_ref().map_or(0.0, |m| m.current_rms());
+                                        debug_logger.log(
+                                            "MONITOR",
+                                            &format!(
+                                                "mic_rms_max={monitor_mic_max:.4} raw_mic={monitor_raw_mic_max:.4} spk_rms_max={:.4} spk_env={:.4} bleed_gain={:.2} erle_db={monitor_erle_max:.1} nbands={monitor_nbands_max} vad_max={monitor_vad_max:.2} corr_max={monitor_corr_max:.2} speaking={}",
+                                                monitor_spk_max.max(spk_rms),
+                                                segmenter.spk_env(),
+                                                segmenter.bleed_gain(),
+                                                segmenter.is_speaking()
+                                            ),
+                                        );
+                                        last_monitor = Instant::now();
+                                        monitor_mic_max = 0.0;
+                                        monitor_raw_mic_max = 0.0;
+                                        monitor_spk_max = 0.0;
+                                        monitor_vad_max = 0.0;
+                                        monitor_corr_max = 0.0;
+                                        monitor_erle_max = 0.0;
+                                        monitor_nbands_max = 0;
+                                    }
+                                    continue;
+                                }
+                                Err(RecvTimeoutError::Disconnected) => break,
                             }
-                            Err(mpsc::TryRecvError::Empty) => {}
                         }
-                    }
-                    let mono = match audio_rx.recv_timeout(Duration::from_millis(50)) {
-                        Ok(buf) => buf,
-                        Err(RecvTimeoutError::Timeout) => {
-                            if last_monitor.elapsed() >= MONITOR_INTERVAL {
-                                let spk_rms = loopback.as_ref().map_or(0.0, |m| m.current_rms());
-                                debug_logger.log(
-                                    "MONITOR",
-                                    &format!(
-                                        "mic_rms_max={monitor_mic_max:.4} raw_mic={monitor_raw_mic_max:.4} spk_rms_max={:.4} spk_env={:.4} bleed_gain={:.2} erle_db={monitor_erle_max:.1} nbands={monitor_nbands_max} vad_max={monitor_vad_max:.2} corr_max={monitor_corr_max:.2} speaking={}",
-                                        monitor_spk_max.max(spk_rms),
-                                        segmenter.spk_env(),
-                                        segmenter.bleed_gain(),
-                                        segmenter.is_speaking()
-                                    ),
-                                );
-                                last_monitor = Instant::now();
-                                monitor_mic_max = 0.0;
-                                monitor_raw_mic_max = 0.0;
-                                monitor_spk_max = 0.0;
-                                monitor_vad_max = 0.0;
-                                monitor_corr_max = 0.0;
-                                monitor_erle_max = 0.0;
-                                monitor_nbands_max = 0;
-                            }
-                            continue;
-                        }
-                        Err(RecvTimeoutError::Disconnected) => break,
                     };
 
                     // Resample into persistent 16 kHz staging buffer (keeps leftover sub-chunk samples),
@@ -1624,6 +1696,9 @@ impl HandsFreeHandle {
                             let effective_vad = if post_resume_block { 0.0 } else { vad_prob };
 
                             let ev = segmenter.push_chunk_with_aec(&clean_chunk, effective_vad, aec_m);
+                            if segmenter.silence_chunks() == 0 {
+                                pending_eou = None;
+                            }
                             let echo_corr = segmenter.last_echo_corr();
                             if echo_corr > monitor_corr_max {
                                 monitor_corr_max = echo_corr;
@@ -1719,7 +1794,7 @@ impl HandsFreeHandle {
                                                 "EOU_REQUEST",
                                                 &format!("silence_ms={}", silence_chunks * 32),
                                             );
-                                            pending_eou = Some(reply_rx);
+                                            pending_eou = Some((segmenter.probe_epoch(), reply_rx));
                                         }
                                     }
                                 }
@@ -2792,6 +2867,95 @@ mod tests {
             }
         }
         assert!(finished, "expected MaxDuration cap to trigger");
+    }
+
+    #[test]
+    fn stale_eou_after_resumed_speech_is_ignored() {
+        let mut seg = VadSegmenter::new();
+        let loud = vec![0.05f32; CHUNK_SAMPLES];
+        let quiet = vec![0.001f32; CHUNK_SAMPLES];
+
+        for _ in 0..14 {
+            let _ = seg.push_chunk(&loud, 0.9, 0.05, 0.0);
+        }
+        let mut probed = false;
+        for _ in 0..SILENCE_PROBE_CHUNKS {
+            if matches!(
+                seg.push_chunk(&quiet, 0.05, 0.001, 0.0),
+                SegmentEvent::PauseProbe { .. }
+            ) {
+                probed = true;
+                break;
+            }
+        }
+        assert!(probed, "expected PauseProbe");
+        let old_epoch = seg.probe_epoch();
+
+        // User resumes speaking while CheckEou was in flight on the worker thread.
+        for _ in 0..2 {
+            let _ = seg.push_chunk(&loud, 0.9, 0.05, 0.0);
+        }
+        assert_eq!(seg.silence_chunks(), 0);
+        assert_eq!(seg.apply_eou(Some(0.92)), SegmentEvent::None);
+        assert_eq!(seg.apply_eou_for_epoch(old_epoch, Some(0.92)), SegmentEvent::None);
+    }
+
+    #[test]
+    fn finish_now_preserves_unvoiced_tail_into_preroll() {
+        let mut seg = VadSegmenter::new();
+        let loud = vec![0.05f32; CHUNK_SAMPLES];
+        let quiet = vec![0.001f32; CHUNK_SAMPLES];
+
+        for _ in 0..14 {
+            let _ = seg.push_chunk(&loud, 0.9, 0.05, 0.0);
+        }
+        for _ in 0..SILENCE_PROBE_CHUNKS {
+            let _ = seg.push_chunk(&quiet, 0.05, 0.001, 0.0);
+        }
+        assert!(matches!(
+            seg.apply_eou(Some(0.90)),
+            SegmentEvent::SpeechFinished { .. }
+        ));
+
+        let mut started_preroll = None;
+        for _ in 0..START_CONSEC_CHUNKS {
+            if let SegmentEvent::SpeechStarted { preroll_chunks, .. } =
+                seg.push_chunk(&loud, 0.9, 0.05, 0.0)
+            {
+                started_preroll = Some(preroll_chunks);
+            }
+        }
+        let preroll = started_preroll.expect("expected immediate next utterance to start");
+        assert!(
+            preroll >= 15,
+            "expected >=15 carried preroll chunks, got {preroll}"
+        );
+    }
+
+    #[test]
+    fn soft_max_duration_waits_for_word_gap() {
+        let mut seg = VadSegmenter::new();
+        let loud = vec![0.05f32; CHUNK_SAMPLES];
+        let quiet = vec![0.001f32; CHUNK_SAMPLES];
+
+        for _ in 0..(SOFT_MAX_UTTERANCE_CHUNKS + 10) {
+            let ev = seg.push_chunk(&loud, 0.95, 0.05, 0.0);
+            assert!(
+                !matches!(ev, SegmentEvent::SpeechFinished { .. }),
+                "must not chop mid-syllable during continuous speech past soft max"
+            );
+        }
+
+        let mut finished_reason = None;
+        for _ in 0..SOFT_SPLIT_SILENCE_CHUNKS {
+            if let SegmentEvent::SpeechFinished { reason, .. } =
+                seg.push_chunk(&quiet, 0.05, 0.001, 0.0)
+            {
+                finished_reason = Some(reason);
+                break;
+            }
+        }
+        assert_eq!(finished_reason, Some(EndReason::MaxDuration));
     }
 
     #[test]

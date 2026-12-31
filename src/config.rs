@@ -4,8 +4,10 @@ use std::path::{Path, PathBuf};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyNameTextW, MAPVK_VK_TO_VSC, MapVirtualKeyW};
 
 use crate::debug_log::DebugLogLevel;
+use crate::win_util::exe_sibling_path;
 
 pub const DEFAULT_HOTKEY_VK: u32 = 0x77; // VK_F8
+pub const DEFAULT_LLM_ENDPOINT: &str = "http://127.0.0.1:39090/v1/chat/completions";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TalkMode {
@@ -85,6 +87,61 @@ impl OutputMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LauncherBackend {
+    Native,
+    Flow,
+}
+
+impl LauncherBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LauncherBackend::Native => "native",
+            LauncherBackend::Flow => "flow",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "flow" | "flowlauncher" | "flow_launcher" => LauncherBackend::Flow,
+            _ => LauncherBackend::Native,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TtsMode {
+    VoiceOnly,
+    Always,
+    Off,
+}
+
+impl TtsMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TtsMode::VoiceOnly => "voice_only",
+            TtsMode::Always => "always",
+            TtsMode::Off => "off",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "always" | "on" | "true" => TtsMode::Always,
+            "off" | "false" | "none" => TtsMode::Off,
+            _ => TtsMode::VoiceOnly,
+        }
+    }
+
+    pub fn should_speak(self, is_voice: bool) -> bool {
+        match self {
+            TtsMode::VoiceOnly => is_voice,
+            TtsMode::Always => true,
+            TtsMode::Off => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DiscoveredPack {
     pub file_name: String,
@@ -106,11 +163,19 @@ pub fn default_escape_phrases() -> Vec<String> {
         .collect()
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConfigSections {
+    pub sites: String,
+    pub apps: String,
+    pub folders: String,
+    pub commands: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub hotkey_vk: u32,
     pub talk_mode: TalkMode,
-    /// `"en"` by default, `"auto"` (when `tinylid.bin` is present), or any language code found in `models/*.tzf`.
+    /// `"auto"` (when `tinylid.bin` is present), `"en"`, or any language code found in `models/*.tzf`.
     pub lang_mode: String,
     /// Optional comma-separated list of candidate languages for `"auto"` mode (empty = all discovered).
     pub lid_langs: Vec<String>,
@@ -122,10 +187,22 @@ pub struct Config {
     pub debug_log: DebugLogLevel,
     pub show_result_pill: bool,
     pub flow_launcher_enabled: bool,
+    pub launcher_backend: LauncherBackend,
     pub flow_launcher_hotkey: String,
+    pub palette_hotkey_enabled: bool,
     pub flow_launcher_wake_words: Vec<String>,
+    pub earcons_enabled: bool,
+    pub bookmarks_enabled: bool,
+    pub llm_endpoint: String,
+    pub llm_model: String,
+    pub tts_mode: TtsMode,
+    pub tts_voice: String,
+    pub tts_confirm_commands: bool,
     pub enter_phrases: Vec<String>,
     pub escape_phrases: Vec<String>,
+    pub raw_sites_section: String,
+    pub raw_apps_section: String,
+    pub raw_folders_section: String,
     pub raw_commands_section: String,
     pub threads: usize,
 }
@@ -148,24 +225,41 @@ impl Default for Config {
             debug_log: DebugLogLevel::Off,
             show_result_pill: true,
             flow_launcher_enabled: true,
+            launcher_backend: LauncherBackend::Native,
             flow_launcher_hotkey: crate::launcher::DEFAULT_FLOW_HOTKEY.to_string(),
+            palette_hotkey_enabled: true,
             flow_launcher_wake_words: crate::launcher::default_wake_words(),
+            earcons_enabled: true,
+            bookmarks_enabled: true,
+            llm_endpoint: DEFAULT_LLM_ENDPOINT.to_string(),
+            llm_model: String::new(),
+            tts_mode: TtsMode::VoiceOnly,
+            tts_voice: String::new(),
+            tts_confirm_commands: false,
             enter_phrases: default_enter_phrases(),
             escape_phrases: default_escape_phrases(),
+            raw_sites_section: String::new(),
+            raw_apps_section: String::new(),
+            raw_folders_section: String::new(),
             raw_commands_section: String::new(),
             threads,
         }
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveSection {
+    Top,
+    Sites,
+    Apps,
+    Folders,
+    Commands,
+    Other,
+}
+
 impl Config {
     pub fn config_path() -> PathBuf {
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(dir) = exe.parent()
-        {
-            return dir.join("tinyasr-dictate.cfg");
-        }
-        PathBuf::from("tinyasr-dictate.cfg")
+        exe_sibling_path("tinyasr-dictate.cfg")
     }
 
     pub fn load() -> Self {
@@ -178,17 +272,44 @@ impl Config {
 
     pub fn parse_str(contents: &str) -> Self {
         let mut cfg = Self::default();
-        let mut in_commands = false;
+        let mut section = ActiveSection::Top;
+        let mut sites_lines = Vec::new();
+        let mut apps_lines = Vec::new();
+        let mut folders_lines = Vec::new();
         let mut commands_lines = Vec::new();
+
         for raw_line in contents.lines() {
             let line = raw_line.trim();
-            if line.eq_ignore_ascii_case("[commands]") {
-                in_commands = true;
+            if line.starts_with('[') && line.ends_with(']') {
+                let name = line[1..line.len() - 1].trim().to_ascii_lowercase();
+                section = match name.as_str() {
+                    "sites" => ActiveSection::Sites,
+                    "apps" => ActiveSection::Apps,
+                    "folders" => ActiveSection::Folders,
+                    "commands" => ActiveSection::Commands,
+                    _ => ActiveSection::Other,
+                };
                 continue;
             }
-            if in_commands {
-                commands_lines.push(raw_line);
-                continue;
+            match section {
+                ActiveSection::Sites => {
+                    sites_lines.push(raw_line);
+                    continue;
+                }
+                ActiveSection::Apps => {
+                    apps_lines.push(raw_line);
+                    continue;
+                }
+                ActiveSection::Folders => {
+                    folders_lines.push(raw_line);
+                    continue;
+                }
+                ActiveSection::Commands => {
+                    commands_lines.push(raw_line);
+                    continue;
+                }
+                ActiveSection::Other => continue,
+                ActiveSection::Top => {}
             }
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -212,11 +333,7 @@ impl Config {
                         }
                     }
                     "lid_langs" => {
-                        cfg.lid_langs = v
-                            .split(',')
-                            .map(|s| s.trim().to_ascii_lowercase())
-                            .filter(|s| !s.is_empty())
-                            .collect();
+                        cfg.lid_langs = parse_csv_lower(v);
                     }
                     "output_mode" => cfg.output_mode = OutputMode::from_str(v),
                     "smart_format" => {
@@ -249,40 +366,53 @@ impl Config {
                             cfg.show_result_pill = b;
                         }
                     }
-                    "flow_launcher_enabled" => {
+                    "flow_launcher_enabled" | "commands_enabled" => {
                         if let Some(b) = parse_bool(v) {
                             cfg.flow_launcher_enabled = b;
                         }
                     }
-                    "flow_launcher_hotkey" => {
+                    "launcher_backend" => cfg.launcher_backend = LauncherBackend::from_str(v),
+                    "flow_launcher_hotkey" | "command_hotkey" => {
                         if !v.is_empty() {
                             cfg.flow_launcher_hotkey = v.to_string();
                         }
                     }
-                    "flow_launcher_wake_words" => {
-                        let words: Vec<String> = v
-                            .split(',')
-                            .map(|s| s.trim().to_ascii_lowercase())
-                            .filter(|s| !s.is_empty())
-                            .collect();
+                    "palette_hotkey_enabled" => {
+                        if let Some(b) = parse_bool(v) {
+                            cfg.palette_hotkey_enabled = b;
+                        }
+                    }
+                    "flow_launcher_wake_words" | "wake_words" => {
+                        let words = parse_csv_lower(v);
                         if !words.is_empty() {
                             cfg.flow_launcher_wake_words = words;
                         }
                     }
-                    "enter_phrases" => {
-                        cfg.enter_phrases = v
-                            .split(',')
-                            .map(|s| s.trim().to_ascii_lowercase())
-                            .filter(|s| !s.is_empty())
-                            .collect();
+                    "earcons_enabled" => {
+                        if let Some(b) = parse_bool(v) {
+                            cfg.earcons_enabled = b;
+                        }
                     }
-                    "escape_phrases" => {
-                        cfg.escape_phrases = v
-                            .split(',')
-                            .map(|s| s.trim().to_ascii_lowercase())
-                            .filter(|s| !s.is_empty())
-                            .collect();
+                    "bookmarks_enabled" => {
+                        if let Some(b) = parse_bool(v) {
+                            cfg.bookmarks_enabled = b;
+                        }
                     }
+                    "llm_endpoint" => {
+                        if !v.is_empty() {
+                            cfg.llm_endpoint = v.to_string();
+                        }
+                    }
+                    "llm_model" => cfg.llm_model = v.to_string(),
+                    "tts_mode" => cfg.tts_mode = TtsMode::from_str(v),
+                    "tts_voice" => cfg.tts_voice = v.to_string(),
+                    "tts_confirm_commands" => {
+                        if let Some(b) = parse_bool(v) {
+                            cfg.tts_confirm_commands = b;
+                        }
+                    }
+                    "enter_phrases" => cfg.enter_phrases = parse_csv_lower(v),
+                    "escape_phrases" => cfg.escape_phrases = parse_csv_lower(v),
                     "threads" => {
                         if let Ok(t) = v.parse::<usize>() {
                             cfg.threads = t.clamp(1, 8);
@@ -292,25 +422,22 @@ impl Config {
                 }
             }
         }
-        if in_commands {
-            cfg.raw_commands_section = commands_lines.join("\n").trim_end().to_string();
-        }
+
+        cfg.raw_sites_section = sites_lines.join("\n").trim_end().to_string();
+        cfg.raw_apps_section = apps_lines.join("\n").trim_end().to_string();
+        cfg.raw_folders_section = folders_lines.join("\n").trim_end().to_string();
+        cfg.raw_commands_section = commands_lines.join("\n").trim_end().to_string();
         cfg
     }
 
-    pub fn read_commands_section(contents: &str) -> String {
-        let mut in_commands = false;
-        let mut lines = Vec::new();
-        for raw_line in contents.lines() {
-            if raw_line.trim().eq_ignore_ascii_case("[commands]") {
-                in_commands = true;
-                continue;
-            }
-            if in_commands {
-                lines.push(raw_line);
-            }
+    pub fn read_sections(contents: &str) -> ConfigSections {
+        let cfg = Self::parse_str(contents);
+        ConfigSections {
+            sites: cfg.raw_sites_section,
+            apps: cfg.raw_apps_section,
+            folders: cfg.raw_folders_section,
+            commands: cfg.raw_commands_section,
         }
-        lines.join("\n")
     }
 
     pub fn ensure_config_file(&self) -> Result<PathBuf, String> {
@@ -321,32 +448,45 @@ impl Config {
         Ok(path)
     }
 
-    pub fn serialize(&self, existing_commands_section: Option<&str>) -> String {
+    pub fn serialize(&self) -> String {
         let lid_line = if self.lid_langs.is_empty() {
             "# lid_langs=en,hi,ml\n".to_string()
         } else {
             format!("lid_langs={}\n", self.lid_langs.join(","))
         };
-        let commands_body = existing_commands_section
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                (!self.raw_commands_section.trim().is_empty())
-                    .then_some(self.raw_commands_section.as_str())
-            })
-            .unwrap_or(
-                "# Custom Flow Launcher command overrides (spoken phrase = Flow Launcher query)\n\
-                 # Changes in this section hot-reload immediately on save — no restart needed.\n\
-                 # Exact alias examples:\n\
-                 # ssh prod = > ssh root@prod.example.com\n\
-                 # open notes = obsidian\n\
-                 # Parameterized {arg} examples:\n\
-                 # google {q} = g {q}\n\
-                 # youtube {q} = yt {q}\n\
-                 # Active File Explorer {cwd} examples:\n\
-                 # vscode here = > code \"{cwd}\"\n\
-                 # terminal here = > wt -d \"{cwd}\"\n\
-                 # git status here = > wt -d \"{cwd}\" cmd /k git status",
-            );
+        let sites_body = if self.raw_sites_section.trim().is_empty() {
+            "# Optional overrides & custom sites (format: name = home_url | search_url_with_{q:url})\n\
+             # Built-ins already include: youtube, google, maps, github, reddit, wikipedia, duckduckgo, gmail, calendar, chatgpt, claude\n\
+             # docs = https://docs.rs | https://docs.rs/releases/search?query={q:url}"
+        } else {
+            self.raw_sites_section.as_str()
+        };
+        let apps_body = if self.raw_apps_section.trim().is_empty() {
+            "# Explicit app registry (zero Start Menu auto-scanning; supports %ENV% vars)\n\
+             # vscode = code\n\
+             # terminal = wt.exe\n\
+             # notepad = notepad.exe"
+        } else {
+            self.raw_apps_section.as_str()
+        };
+        let folders_body = if self.raw_folders_section.trim().is_empty() {
+            "# Explicit folder registry (supports %USERPROFILE% and other env vars)\n\
+             downloads = %USERPROFILE%\\Downloads\n\
+             desktop = %USERPROFILE%\\Desktop\n\
+             documents = %USERPROFILE%\\Documents"
+        } else {
+            self.raw_folders_section.as_str()
+        };
+        let commands_body = if self.raw_commands_section.trim().is_empty() {
+            "# Custom command overrides (hot-reloads on save — no restart needed)\n\
+             # Native action prefixes: url:, cmd:, app:, folder:, confirm:, or legacy Flow `> `\n\
+             # youtube {q} = url:https://www.youtube.com/results?search_query={q:url}\n\
+             # vscode here = cmd:code \"{cwd}\"\n\
+             # terminal here = cmd:wt -d \"{cwd}\""
+        } else {
+            self.raw_commands_section.as_str()
+        };
+
         format!(
             "# TinyASR Dictate configuration\n\
              hotkey_vk=0x{:02X}\n\
@@ -361,11 +501,29 @@ impl Config {
              debug_log={}\n\
              show_result_pill={}\n\
              flow_launcher_enabled={}\n\
+             launcher_backend={}\n\
              flow_launcher_hotkey={}\n\
+             palette_hotkey_enabled={}\n\
              flow_launcher_wake_words={}\n\
+             earcons_enabled={}\n\
+             bookmarks_enabled={}\n\
+             llm_endpoint={}\n\
+             llm_model={}\n\
+             tts_mode={}\n\
+             tts_voice={}\n\
+             tts_confirm_commands={}\n\
              enter_phrases={}\n\
              escape_phrases={}\n\
              threads={}\n\
+             \n\
+             [sites]\n\
+             {sites_body}\n\
+             \n\
+             [apps]\n\
+             {apps_body}\n\
+             \n\
+             [folders]\n\
+             {folders_body}\n\
              \n\
              [commands]\n\
              {commands_body}\n",
@@ -380,48 +538,45 @@ impl Config {
             self.debug_log.as_str(),
             self.show_result_pill,
             self.flow_launcher_enabled,
+            self.launcher_backend.as_str(),
             self.flow_launcher_hotkey,
+            self.palette_hotkey_enabled,
             self.flow_launcher_wake_words.join(","),
+            self.earcons_enabled,
+            self.bookmarks_enabled,
+            self.llm_endpoint,
+            self.llm_model,
+            self.tts_mode.as_str(),
+            self.tts_voice,
+            self.tts_confirm_commands,
             self.enter_phrases.join(","),
             self.escape_phrases.join(","),
             self.threads,
         )
     }
 
+    /// Saves GUI-editable fields while strictly preserving every hand-edited top-level key
+    /// and all `[sites]`, `[apps]`, `[folders]`, and `[commands]` sections on disk.
     pub fn save(&self) -> Result<(), String> {
         let path = Self::config_path();
-        let disk_text = fs::read_to_string(&path).ok();
-        let disk_commands = disk_text.as_deref().map(Self::read_commands_section);
-        // Preserve hand-edited enter_phrases / escape_phrases on disk since the GUI has no fields for them.
-        let mut to_save = self.clone();
-        if let Some(raw) = disk_text.as_deref() {
-            let mut has_enter = false;
-            let mut has_escape = false;
-            for line in raw.lines() {
-                let t = line.trim();
-                if t.eq_ignore_ascii_case("[commands]") {
-                    break;
-                }
-                if let Some((k, _)) = t.split_once('=') {
-                    let k = k.trim();
-                    if k == "enter_phrases" {
-                        has_enter = true;
-                    } else if k == "escape_phrases" {
-                        has_escape = true;
-                    }
-                }
-            }
-            if has_enter || has_escape {
-                let disk_cfg = Self::parse_str(raw);
-                if has_enter {
-                    to_save.enter_phrases = disk_cfg.enter_phrases;
-                }
-                if has_escape {
-                    to_save.escape_phrases = disk_cfg.escape_phrases;
-                }
-            }
-        }
-        let text = to_save.serialize(disk_commands.as_deref());
+        let to_save = if let Ok(raw) = fs::read_to_string(&path) {
+            let mut merged = Self::parse_str(&raw);
+            merged.hotkey_vk = self.hotkey_vk;
+            merged.talk_mode = self.talk_mode;
+            merged.lang_mode = self.lang_mode.clone();
+            merged.output_mode = self.output_mode;
+            merged.smart_format = self.smart_format;
+            merged.auto_pause_media = self.auto_pause_media;
+            merged.debug_log = self.debug_log;
+            merged.show_result_pill = self.show_result_pill;
+            merged.flow_launcher_enabled = self.flow_launcher_enabled;
+            merged.tts_confirm_commands = self.tts_confirm_commands;
+            merged
+        } else {
+            self.clone()
+        };
+
+        let text = to_save.serialize();
         let tmp_path = path.with_extension("cfg.tmp");
         fs::write(&tmp_path, text)
             .map_err(|e| format!("Failed to write {}: {e}", tmp_path.display()))?;
@@ -430,6 +585,13 @@ impl Config {
             format!("Failed to replace {}: {e}", path.display())
         })
     }
+}
+
+fn parse_csv_lower(v: &str) -> Vec<String> {
+    v.split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 fn parse_bool(s: &str) -> Option<bool> {
@@ -497,11 +659,12 @@ pub fn discover_model_packs(dir: &Path) -> Vec<DiscoveredPack> {
     packs
 }
 
+#[cfg(test)]
 fn has_required_models(dir: &Path) -> bool {
     dir.join("silero_vad.onnx").is_file() && !discover_model_packs(dir).is_empty()
 }
 
-pub fn resolve_models_dir() -> Option<PathBuf> {
+pub fn candidate_models_dirs() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         let mut cur = exe.parent();
@@ -517,8 +680,14 @@ pub fn resolve_models_dir() -> Option<PathBuf> {
     candidates.push(PathBuf::from("models"));
     candidates.push(PathBuf::from("../../models"));
     candidates.push(PathBuf::from("../../../models"));
+    candidates
+}
 
-    candidates.into_iter().find(|p| has_required_models(p))
+#[cfg(test)]
+pub fn resolve_models_dir() -> Option<PathBuf> {
+    candidate_models_dirs()
+        .into_iter()
+        .find(|p| has_required_models(p))
 }
 
 pub fn lang_display_name(code: &str) -> String {
@@ -708,6 +877,12 @@ mod tests {
             assert_eq!(OutputMode::from_str(mode.as_str()), mode);
             assert_eq!(OutputMode::from_index(mode.to_index()), mode);
         }
+        assert_eq!(LauncherBackend::from_str("flow"), LauncherBackend::Flow);
+        assert_eq!(LauncherBackend::from_str("native"), LauncherBackend::Native);
+        assert!(TtsMode::VoiceOnly.should_speak(true));
+        assert!(!TtsMode::VoiceOnly.should_speak(false));
+        assert!(TtsMode::Always.should_speak(false));
+        assert!(!TtsMode::Off.should_speak(true));
     }
 
     #[test]
@@ -721,22 +896,36 @@ mod tests {
     }
 
     #[test]
-    fn preserves_commands_section_across_parse_and_serialize() {
+    fn preserves_all_sections_across_parse_and_serialize() {
         let input = "\
             hotkey_vk=0x77\n\
-            flow_launcher_enabled=true\n\
-            flow_launcher_wake_words=hey system,hey launcher\n\
-            \n\
+            launcher_backend=native\n\
+            tts_mode=voice_only\n\
+            tts_confirm_commands=true\n\
+            [sites]\n\
+            docs = https://docs.rs | https://docs.rs/releases/search?query={q:url}\n\
+            [apps]\n\
+            vscode = code\n\
+            [folders]\n\
+            codes = D:\\Codes\n\
             [commands]\n\
-            ssh prod = > ssh root@prod.example.com\n\
-            open notes = obsidian\n";
+            ssh prod = cmd:wt ssh root@prod.example.com\n";
         let cfg = Config::parse_str(input);
-        assert_eq!(cfg.flow_launcher_wake_words, vec!["hey system", "hey launcher"]);
-        assert!(cfg.raw_commands_section.contains("ssh prod = > ssh root@prod.example.com"));
-        let serialized = cfg.serialize(None);
+        assert_eq!(cfg.launcher_backend, LauncherBackend::Native);
+        assert_eq!(cfg.tts_mode, TtsMode::VoiceOnly);
+        assert!(cfg.tts_confirm_commands);
+        assert!(cfg.raw_sites_section.contains("docs.rs"));
+        assert!(cfg.raw_apps_section.contains("vscode = code"));
+        assert!(cfg.raw_folders_section.contains("D:\\Codes"));
+        assert!(cfg.raw_commands_section.contains("ssh prod"));
+        let serialized = cfg.serialize();
+        assert!(serialized.contains("tts_confirm_commands=true\n"));
+        assert!(serialized.contains("[sites]"));
+        assert!(serialized.contains("[apps]"));
+        assert!(serialized.contains("[folders]"));
         assert!(serialized.contains("[commands]"));
-        assert!(serialized.contains("ssh prod = > ssh root@prod.example.com"));
-        assert!(serialized.contains("open notes = obsidian"));
+        assert!(serialized.contains("vscode = code"));
+        assert!(serialized.contains("D:\\Codes"));
     }
 
     #[test]
@@ -753,10 +942,21 @@ mod tests {
         assert_eq!(cfg.debug_log, DebugLogLevel::Off);
         assert!(cfg.show_result_pill);
         assert!(cfg.flow_launcher_enabled);
+        assert_eq!(cfg.launcher_backend, LauncherBackend::Native);
         assert_eq!(cfg.flow_launcher_hotkey, "Alt+S");
-        assert_eq!(cfg.flow_launcher_wake_words, vec!["hey system", "hey launcher"]);
+        assert!(cfg.palette_hotkey_enabled);
+        assert!(cfg.earcons_enabled);
+        assert!(cfg.bookmarks_enabled);
+        assert_eq!(cfg.llm_endpoint, DEFAULT_LLM_ENDPOINT);
+        assert_eq!(cfg.tts_mode, TtsMode::VoiceOnly);
+        assert!(!cfg.tts_confirm_commands);
+        assert_eq!(
+            cfg.flow_launcher_wake_words,
+            vec!["hey jarvis", "hey system", "hey launcher"]
+        );
         assert_eq!(cfg.enter_phrases, default_enter_phrases());
         assert_eq!(cfg.escape_phrases, default_escape_phrases());
+        assert!(cfg.raw_folders_section.contains("downloads"));
         assert!(cfg.raw_commands_section.contains("vscode here"));
     }
 
@@ -768,7 +968,7 @@ mod tests {
         let cfg = Config::parse_str(input);
         assert_eq!(cfg.enter_phrases, vec!["press enter", "send it", "go ahead"]);
         assert_eq!(cfg.escape_phrases, vec!["cancel that"]);
-        let serialized = cfg.serialize(None);
+        let serialized = cfg.serialize();
         assert!(serialized.contains("enter_phrases=press enter,send it,go ahead\n"));
         assert!(serialized.contains("escape_phrases=cancel that\n"));
 
@@ -788,6 +988,8 @@ mod tests {
     fn default_lang_mode_is_auto() {
         let cfg = Config::default();
         assert_eq!(cfg.lang_mode, "auto");
+        assert_eq!(cfg.launcher_backend, LauncherBackend::Native);
+        assert_eq!(cfg.tts_mode, TtsMode::VoiceOnly);
         assert!(cfg.auto_pause_media);
         assert_eq!(cfg.hands_free_idle_sleep_mins, 25);
         assert!(!cfg.hands_free_strict_speaker_gate);

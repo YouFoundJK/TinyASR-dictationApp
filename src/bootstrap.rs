@@ -7,9 +7,9 @@ use std::process::Command;
 use flate2::read::GzDecoder;
 
 use crate::config::discover_model_packs;
+use crate::win_util::CREATE_NO_WINDOW;
 
 const HF_MODELS_BASE: &str = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models";
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn dir_has_any_model_hint(dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -40,23 +40,10 @@ fn dir_has_any_model_hint(dir: &Path) -> bool {
 /// Find an existing `models` folder containing any TinyASR files (including `.gz`),
 /// or return `<exe_dir>\models` (creating it if needed).
 pub fn ensure_models_dir() -> PathBuf {
-    let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        let mut cur = exe.parent();
-        for _ in 0..4 {
-            if let Some(dir) = cur {
-                candidates.push(dir.join("models"));
-                cur = dir.parent();
-            } else {
-                break;
-            }
-        }
-    }
-    candidates.push(PathBuf::from("models"));
-    candidates.push(PathBuf::from("../../models"));
-    candidates.push(PathBuf::from("../../../models"));
-
-    if let Some(found) = candidates.into_iter().find(|p| dir_has_any_model_hint(p)) {
+    if let Some(found) = crate::config::candidate_models_dirs()
+        .into_iter()
+        .find(|p| dir_has_any_model_hint(p))
+    {
         return found;
     }
 

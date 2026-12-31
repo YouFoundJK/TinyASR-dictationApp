@@ -6,19 +6,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 
-use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CreateBitmap,
-    CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen,
+    CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreatePen,
     CreateRoundRectRgn, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, DrawTextW,
     Ellipse, EndPaint, FillRect, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, PAINTSTRUCT, PS_SOLID,
     RoundRect, SRCCOPY, SelectObject, SetBkColor, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
     DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
-use windows_sys::Win32::UI::Controls::SetWindowTheme;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     Shell_NotifyIconW,
@@ -35,24 +33,34 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetLayeredWindowAttributes, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow,
     SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage,
     WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_PAINT, WM_RBUTTONUP,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_PAINT, WM_RBUTTONUP,
     WM_SETFONT, WM_SETICON, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_GROUP, WS_POPUP,
     WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::audio::Recorder;
-use crate::config::{Config, OutputMode, TalkMode, lang_display_name, vk_to_name};
+use crate::config::{Config, LauncherBackend, OutputMode, TalkMode, lang_display_name, vk_to_name};
 use crate::debug_log::{DebugLogLevel, DebugLogger};
+use crate::earcon::{EarconKind, play_earcon};
 use crate::engine::{
-    EngineCmd, HF_STATE_SPEECH_END, HF_STATE_SPEECH_START, STATUS_ARM_HANDS_FREE,
+    EngineCmd, HF_STATE_SPEECH_END, HF_STATE_SPEECH_START, PendingConfirm, STATUS_ARM_HANDS_FREE,
     STATUS_DISARM_HANDS_FREE, STATUS_ERROR, STATUS_SHOW_VOICE_COMMANDS, TranscribeSource,
-    WM_APP_HF_STATE, WM_APP_STATUS,
+    WM_APP_CONFIRM_REQ, WM_APP_HF_STATE, WM_APP_STATUS,
 };
 use crate::handsfree::{HandsFreeHandle, HandsFreeRuntimeCfg};
-use crate::hotkey::{HotkeyHook, WM_APP_HOTKEY_DOWN, WM_APP_HOTKEY_UP, WM_APP_KEY_CAPTURED};
+use crate::helper_client::{TtsController, emit_voice_cmd_audio, spawn_palette_ui};
+use crate::hotkey::{
+    HotkeyHook, WM_APP_CONFIRM_KEY, WM_APP_HOTKEY_DOWN, WM_APP_HOTKEY_UP, WM_APP_KEY_CAPTURED,
+};
+use crate::launcher::{LauncherHotkey, execute_native_action, spoken_confirmation_for};
+use crate::win_util::{
+    DARK_BG_COLOR, DARK_CTRL_COLOR, DARK_TEXT_COLOR, apply_control_theme, apply_window_theme,
+    create_ui_font, is_windows_dark_mode, rgb, wide,
+};
 
 const WM_APP_TRAY: u32 = WM_APP + 10;
+const HOTKEY_ID_PALETTE: i32 = 42;
 
 // Tray menu IDs
 const IDM_SETTINGS: usize = 1001;
@@ -72,6 +80,8 @@ const IDM_EDIT_COMMANDS: usize = 1046;
 const IDM_RESULT_PILL: usize = 1047;
 const IDM_DEBUG_STATS: usize = 1048;
 const IDM_DEBUG_FULL: usize = 1049;
+const IDM_OPEN_PALETTE: usize = 1050;
+const IDM_TTS_CONFIRM: usize = 1051;
 const IDM_LANG_BASE: usize = 1100;
 
 // Settings dialog control IDs
@@ -86,6 +96,7 @@ const IDC_AUTO_PAUSE: isize = 2010;
 const IDC_DEBUG_COMBO: isize = 2011;
 const IDC_FLOW_LAUNCHER: isize = 2012;
 const IDC_RESULT_PILL: isize = 2013;
+const IDC_TTS_CONFIRM: isize = 2014;
 const IDC_BTN_SAVE: isize = 2007;
 const IDC_BTN_CANCEL: isize = 2008;
 
@@ -99,6 +110,8 @@ const COLOR_BTNFACE_BRUSH: isize = 15 + 1;
 // Floating dictation pill dimensions & animation
 const PILL_W: i32 = 152;
 const PILL_TOAST_W: i32 = 300;
+const PILL_CONFIRM_W: i32 = 390;
+const PILL_LLM_W: i32 = 400;
 const PILL_H: i32 = 34;
 const TIMER_ANIM_ID: usize = 1;
 const TIMER_ANIM_MS: u32 = 50;
@@ -107,12 +120,16 @@ const TIMER_STATS_ID: usize = 3;
 const TIMER_STATS_MS: u32 = 10 * 60 * 1000; // 10 minutes
 const TOAST_MS_NORMAL: u32 = 1800;
 const TOAST_MS_ERROR: u32 = 2500;
+const TOAST_MS_LLM: u32 = 5000;
+const TOAST_MS_CONFIRM: u32 = 6500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ToastKind {
     Command,
     Transcript,
     Error,
+    Confirm,
+    Llm,
 }
 
 const TRAY_ICON_ID: u32 = 1;
@@ -147,6 +164,9 @@ struct AppState {
     debug_logger: Arc<DebugLogger>,
     pending_hf_jobs: Arc<AtomicUsize>,
     chatter_strikes: Arc<AtomicUsize>,
+    tts: Arc<TtsController>,
+    pending_confirm: Option<PendingConfirm>,
+    palette_hotkey_registered: bool,
     worker_tx: Sender<EngineCmd>,
     hinstance: HINSTANCE,
     main_hwnd: HWND,
@@ -173,69 +193,6 @@ thread_local! {
     static APP_STATE: RefCell<Option<AppState>> = const { RefCell::new(None) };
 }
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
-    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
-}
-
-const DARK_BG_COLOR: COLORREF = 0x0022_1E1E; // rgb(0x1E, 0x1E, 0x22)
-const DARK_CTRL_COLOR: COLORREF = 0x002C_2626; // rgb(0x26, 0x26, 0x2C)
-const DARK_TEXT_COLOR: COLORREF = 0x00F5_F2F0; // rgb(0xF0, 0xF2, 0xF5)
-
-fn is_windows_dark_mode() -> bool {
-    let subkey = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
-    let value_name = wide("AppsUseLightTheme");
-    let mut data: u32 = 1;
-    let mut size: u32 = size_of::<u32>() as u32;
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            subkey.as_ptr(),
-            value_name.as_ptr(),
-            RRF_RT_REG_DWORD,
-            ptr::null_mut(),
-            &mut data as *mut u32 as *mut _,
-            &mut size,
-        )
-    };
-    status == 0 && data == 0
-}
-
-fn apply_window_theme(hwnd: HWND, dark: bool) {
-    let flag: i32 = if dark { 1 } else { 0 };
-    unsafe {
-        let hr = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
-            &flag as *const i32 as *const _,
-            size_of::<i32>() as u32,
-        );
-        if hr != 0 {
-            // Fallback for older Windows 10 builds (1809-1909)
-            DwmSetWindowAttribute(
-                hwnd,
-                19,
-                &flag as *const i32 as *const _,
-                size_of::<i32>() as u32,
-            );
-        }
-    }
-}
-
-fn apply_control_theme(ctrl: HWND, dark: bool) {
-    unsafe {
-        if dark {
-            let theme = wide("DarkMode_Explorer");
-            SetWindowTheme(ctrl, theme.as_ptr(), ptr::null());
-        } else {
-            SetWindowTheme(ctrl, ptr::null(), ptr::null());
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     config: Config,
@@ -247,6 +204,7 @@ pub fn run(
     debug_logger: Arc<DebugLogger>,
     pending_hf_jobs: Arc<AtomicUsize>,
     chatter_strikes: Arc<AtomicUsize>,
+    tts: Arc<TtsController>,
     hwnd_out: &mut isize,
 ) -> Result<HWND, String> {
     let mut lang_options = Vec::new();
@@ -431,6 +389,9 @@ pub fn run(
                 debug_logger,
                 pending_hf_jobs,
                 chatter_strikes,
+                tts,
+                pending_confirm: None,
+                palette_hotkey_registered: false,
                 worker_tx,
                 hinstance,
                 main_hwnd,
@@ -455,7 +416,10 @@ pub fn run(
         });
 
         add_tray_icon();
-        with_state(|st| sync_debug_stats_timer(st));
+        with_state(|st| {
+            sync_debug_stats_timer(st);
+            sync_palette_hotkey(st);
+        });
         *hwnd_out = main_hwnd as isize;
         Ok(main_hwnd)
     }
@@ -473,28 +437,6 @@ pub fn message_loop() {
 
 fn with_state<R>(f: impl FnOnce(&mut AppState) -> R) -> Option<R> {
     APP_STATE.with(|cell| cell.borrow_mut().as_mut().map(f))
-}
-
-fn create_ui_font(height: i32, weight: i32) -> HFONT {
-    let face = wide("Segoe UI");
-    unsafe {
-        CreateFontW(
-            height,
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            1, // DEFAULT_CHARSET
-            0,
-            0,
-            5, // CLEARTYPE_QUALITY
-            0,
-            face.as_ptr(),
-        )
-    }
 }
 
 fn rounded_rect_sdf(x: f32, y: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
@@ -715,8 +657,38 @@ fn remove_tray_icon(st: &AppState) {
     }
 }
 
+fn sync_palette_hotkey(st: &mut AppState) {
+    if st.main_hwnd.is_null() {
+        return;
+    }
+    if st.palette_hotkey_registered {
+        unsafe {
+            UnregisterHotKey(st.main_hwnd, HOTKEY_ID_PALETTE);
+        }
+        st.palette_hotkey_registered = false;
+    }
+    let want = st.config.flow_launcher_enabled
+        && st.config.launcher_backend == LauncherBackend::Native
+        && st.config.palette_hotkey_enabled;
+    if want && let Some(hk) = LauncherHotkey::parse(&st.config.flow_launcher_hotkey) {
+        let ok = unsafe {
+            RegisterHotKey(
+                st.main_hwnd,
+                HOTKEY_ID_PALETTE,
+                hk.to_win32_register_mods(),
+                hk.key_vk as u32,
+            )
+        };
+        st.palette_hotkey_registered = ok != 0;
+    }
+}
+
 fn show_pill_toast(st: &mut AppState, kind: ToastKind, text: &str) {
-    if !st.config.show_result_pill || st.dot_hwnd.is_null() {
+    if (!st.config.show_result_pill && kind != ToastKind::Confirm) || st.dot_hwnd.is_null() {
+        if kind == ToastKind::Confirm {
+            st.pending_confirm = None;
+            HotkeyHook::set_confirm_active(false);
+        }
         return;
     }
     let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -725,10 +697,11 @@ fn show_pill_toast(st: &mut AppState, kind: ToastKind, text: &str) {
     }
     st.toast = Some((kind, single_line));
     position_and_show_pill(st);
-    let ms = if kind == ToastKind::Error {
-        TOAST_MS_ERROR
-    } else {
-        TOAST_MS_NORMAL
+    let ms = match kind {
+        ToastKind::Confirm => TOAST_MS_CONFIRM,
+        ToastKind::Llm => TOAST_MS_LLM,
+        ToastKind::Error => TOAST_MS_ERROR,
+        ToastKind::Command | ToastKind::Transcript => TOAST_MS_NORMAL,
     };
     unsafe {
         SetTimer(st.dot_hwnd, TIMER_TOAST_ID, ms, None);
@@ -741,13 +714,20 @@ fn position_and_show_pill(st: &mut AppState) {
     }
     let is_active = st.status != AppStatus::Idle || (st.hands_free.is_some() && st.hf_speaking);
     let (show_pill, target_w, needs_anim) = if is_active {
-        st.toast = None;
-        unsafe {
-            KillTimer(st.dot_hwnd, TIMER_TOAST_ID);
+        if st.pending_confirm.is_none() {
+            st.toast = None;
+            unsafe {
+                KillTimer(st.dot_hwnd, TIMER_TOAST_ID);
+            }
         }
         (true, PILL_W, true)
-    } else if st.toast.is_some() {
-        (true, PILL_TOAST_W, false)
+    } else if let Some((kind, _)) = st.toast.as_ref() {
+        let w = match kind {
+            ToastKind::Confirm => PILL_CONFIRM_W,
+            ToastKind::Llm => PILL_LLM_W,
+            _ => PILL_TOAST_W,
+        };
+        (true, w, false)
     } else {
         (false, PILL_W, false)
     };
@@ -901,6 +881,7 @@ fn start_recording(st: &mut AppState) {
     if st.status != AppStatus::Idle {
         return;
     }
+    let _ = st.tts.stop();
     if let Some(hf) = &st.hands_free {
         hf.begin_manual_capture();
         st.manual_from_hf = true;
@@ -997,7 +978,16 @@ fn show_tray_menu(st: &AppState) {
         append(menu, check(st.config.smart_format), IDM_SMART_FORMAT, "Smart Formatting (Lists & Cleanup)");
         append(menu, check(st.config.auto_pause_media), IDM_AUTO_PAUSE, "Auto-Pause Media (Hands-Free)");
         append(menu, check(st.config.show_result_pill), IDM_RESULT_PILL, "Show Result Toast Pill");
-        append(menu, check(st.config.flow_launcher_enabled), IDM_FLOW_LAUNCHER, "Flow Launcher Mode (Hey System)");
+        append(menu, check(st.config.flow_launcher_enabled), IDM_FLOW_LAUNCHER, "Voice Commands (\"Hey Jarvis, ...\")");
+        append(menu, check(st.config.tts_confirm_commands), IDM_TTS_CONFIRM, "Speak Command Confirmations (TTS)");
+        if st.config.launcher_backend == LauncherBackend::Native {
+            append(
+                menu,
+                MF_STRING,
+                IDM_OPEN_PALETTE,
+                &format!("Open Command Bar ({})...", st.config.flow_launcher_hotkey),
+            );
+        }
         append(menu, MF_STRING, IDM_EDIT_COMMANDS, "Edit Config & Commands...");
         let debug_menu = CreatePopupMenu();
         append(debug_menu, check(st.config.debug_log == DebugLogLevel::Off), IDM_DEBUG_OFF, DebugLogLevel::Off.label());
@@ -1062,17 +1052,19 @@ fn open_help_window(st: &mut AppState) {
                   • \"show voice commands\" / \"voice commands help\"  →  open this window\r\n\
                   • \"press enter\" / \"hit enter\" / \"send prompt\" / \"submit now\"  →  Enter (standalone)\r\n\
                   • \"press escape\" / \"hit escape\"  →  Esc (standalone only)\r\n\r\n\
-                Flow Launcher & System Controls:\r\n\
-                  • \"Hey System, play\" (toggles play/pause) / \"sound up/down [N]\" / \"louder [N]\" / \"mute\"\r\n\
-                  • \"Hey System, <cmd>\" or \"Hey Launcher, <cmd>\"  →  Flow Launcher (Alt+S)\r\n\
-                  • Always confirm with Enter or cancel with Esc on keyboard\r\n\
-                  • Auto-discovers Flow Launcher plugin keywords, Quick Access Links,\r\n\
-                    ~/.ssh/config hosts, and Windows Known Folders (fuzzy phonetic match)\r\n\
-                  • SSH: \"ssh <host>\" → > ssh <matched host>\r\n\
-                  • Reminders: \"set reminder in 3 minutes\", \"remind me ...\", \"set an alarm ...\"\r\n\
-                  • Active Explorer folder: \"open vscode here\", \"rscode here\", \"terminal here\"\r\n\
-                  • Folders: \"open folder <name>\" / \"open downloads\"\r\n\
-                  • Single config file: Edit Config & Commands... (tinyasr-dictate.cfg [commands])\r\n\r\n\
+                Native Voice Commands & Silent Palette (Alt+S):\r\n\
+                  • \"Hey Jarvis, ...\" / \"Hey System, ...\" / \"Hey Launcher, ...\"  →  native command\r\n\
+                  • Alt+S opens the silent command palette (0 idle RAM, 100% silent for nighttime use)\r\n\
+                  • Tier A (safe) runs instantly; Tier B (power/kill/shell) asks Amber Confirm (Enter/Esc)\r\n\
+                  • Web: \"youtube <q>\", \"search <q> on youtube\", \"search <q>\", \"open <site/bookmark>\"\r\n\
+                  • Config-only [sites], [apps], [folders], [commands] (zero Start Menu scanning)\r\n\
+                  • Media: \"play\" / \"pause\" / \"next track\" / \"sound up [N]\" / \"mute\"\r\n\
+                  • Alarms (Windows native): \"remind me in 5 min to ...\", \"set alarm for 6:30 am\",\r\n\
+                    \"show my reminders\", \"cancel all alarms\", \"open clock\"\r\n\
+                  • Tools: \"open vscode here\", \"ssh <host>\", \"settings bluetooth\", \"calculate 15% of 200\"\r\n\
+                  • Local LLM: \"ask <q>\", \"fix grammar\", \"make concise\" (\"stop\" silences TTS)\r\n\
+                  • Optional tray/Settings toggle: Speak Command Confirmations (TTS) replaces chimes\r\n\
+                  • Single config file: Edit Config & Commands... (tinyasr-dictate.cfg)\r\n\r\n\
                 Note: Common words like \"task\" and \"to do\" are intentionally never auto-triggered.";
 
     unsafe {
@@ -1243,7 +1235,7 @@ fn open_settings_dialog(st: &mut AppState) {
     let class = wide("TinyAsrDictateSettings");
     let title = wide("TinyASR Dictate — Settings");
     let w = 360;
-    let h = 388;
+    let h = 414;
     let (x, y) = unsafe {
         let sx = GetSystemMetrics(SM_CXSCREEN);
         let sy = GetSystemMetrics(SM_CYSCREEN);
@@ -1521,10 +1513,10 @@ fn open_settings_dialog(st: &mut AppState) {
             0,
         );
 
-        let cb_flow_launcher = CreateWindowExW(
+                        let cb_flow_launcher = CreateWindowExW(
             0,
             wide("BUTTON").as_ptr(),
-            wide("Flow Launcher commands (\"Hey System, ...\")").as_ptr(),
+            wide("Voice commands & palette (\"Hey Jarvis, ...\")").as_ptr(),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
             16,
             252,
@@ -1569,13 +1561,37 @@ fn open_settings_dialog(st: &mut AppState) {
             );
         }
 
+        let cb_tts_confirm = CreateWindowExW(
+            0,
+            wide("BUTTON").as_ptr(),
+            wide("Speak command confirmations via Windows TTS").as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+            16,
+            304,
+            320,
+            22,
+            hwnd,
+            IDC_TTS_CONFIRM as HMENU,
+            st.hinstance,
+            ptr::null(),
+        );
+        apply_font(cb_tts_confirm);
+        if st.config.tts_confirm_commands {
+            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+                cb_tts_confirm,
+                BM_SETCHECK,
+                BST_CHECKED as WPARAM,
+                0,
+            );
+        }
+
         let btn_save = CreateWindowExW(
             0,
             wide("BUTTON").as_ptr(),
             wide("Save").as_ptr(),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
             162,
-            314,
+            340,
             84,
             28,
             hwnd,
@@ -1591,7 +1607,7 @@ fn open_settings_dialog(st: &mut AppState) {
             wide("Cancel").as_ptr(),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
             254,
-            314,
+            340,
             84,
             28,
             hwnd,
@@ -1612,6 +1628,82 @@ unsafe extern "system" fn main_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_HOTKEY => {
+            if wparam as i32 == HOTKEY_ID_PALETTE {
+                if let Err(err) = spawn_palette_ui() {
+                    with_state(|st| {
+                        play_earcon(EarconKind::Error, st.config.earcons_enabled);
+                        show_pill_toast(st, ToastKind::Error, &err);
+                    });
+                }
+            }
+            0
+        }
+        WM_APP_CONFIRM_REQ => {
+            let ptr = lparam as *mut PendingConfirm;
+            if !ptr.is_null() {
+                let req = unsafe { *Box::from_raw(ptr) };
+                with_state(|st| {
+                    if st.dot_hwnd.is_null() || st.status == AppStatus::Recording {
+                        st.pending_confirm = None;
+                        HotkeyHook::set_confirm_active(false);
+                        show_pill_toast(
+                            st,
+                            ToastKind::Error,
+                            &format!("Deferred confirm cancelled while busy: {}", req.label),
+                        );
+                        return;
+                    }
+                    let msg = format!("Confirm: {}?  (Enter / Esc)", req.label);
+                    st.pending_confirm = Some(req);
+                    st.status = AppStatus::Idle;
+                    show_pill_toast(st, ToastKind::Confirm, &msg);
+                });
+            }
+            0
+        }
+        WM_APP_CONFIRM_KEY => {
+            let approved = wparam != 0;
+            with_state(|st| {
+                HotkeyHook::set_confirm_active(false);
+                let Some(req) = st.pending_confirm.take() else {
+                    return;
+                };
+                if approved {
+                    match execute_native_action(&req.action) {
+                        Ok(outcome) => {
+                            let phrase =
+                                spoken_confirmation_for(&req.label, &req.action, &outcome);
+                            emit_voice_cmd_audio(
+                                &st.config,
+                                &st.tts,
+                                EarconKind::Success,
+                                Some(&phrase),
+                                outcome.spoken_text.as_deref(),
+                            );
+                            st.last_info = format!("[CMD] {}", outcome.label);
+                            show_pill_toast(st, ToastKind::Command, &outcome.label);
+                        }
+                        Err(err) => {
+                            emit_voice_cmd_audio(
+                                &st.config,
+                                &st.tts,
+                                EarconKind::Error,
+                                Some("Command failed"),
+                                None,
+                            );
+                            st.last_info = format!("Error: {err}");
+                            show_pill_toast(st, ToastKind::Error, &err);
+                        }
+                    }
+                } else {
+                    st.last_info = "[CMD] Cancelled".to_string();
+                    show_pill_toast(st, ToastKind::Command, "Cancelled");
+                }
+                update_tray_icon(st);
+            });
+            0
+        }
         WM_TIMER => {
             if wparam == TIMER_STATS_ID {
                 with_state(|st| {
@@ -1753,6 +1845,8 @@ unsafe extern "system" fn main_wnd_proc(
                     _ => {
                         let toast_info = if let Some(cmd) = text.strip_prefix("[FLOW] ") {
                             Some((ToastKind::Command, format!("Flow → {cmd}")))
+                        } else if let Some(ans) = text.strip_prefix("[LLM] ") {
+                            Some((ToastKind::Llm, ans.to_string()))
                         } else if let Some(cmd) = text.strip_prefix("[CMD] ") {
                             Some((ToastKind::Command, cmd.to_string()))
                         } else if let Some(msg) = text.strip_prefix("[SKIP] ") {
@@ -1836,22 +1930,30 @@ unsafe extern "system" fn main_wnd_proc(
                     }
                     IDM_FLOW_LAUNCHER => {
                         st.config.flow_launcher_enabled = !st.config.flow_launcher_enabled;
+                        sync_palette_hotkey(st);
                         changed = true;
+                    }
+                    IDM_TTS_CONFIRM => {
+                        st.config.tts_confirm_commands = !st.config.tts_confirm_commands;
+                        if !st.config.tts_confirm_commands {
+                            st.tts.stop();
+                        }
+                        changed = true;
+                    }
+                    IDM_OPEN_PALETTE => {
+                        if let Err(err) = spawn_palette_ui() {
+                            show_pill_toast(st, ToastKind::Error, &err);
+                        }
                     }
                     IDM_EDIT_COMMANDS => {
                         match st.config.ensure_config_file() {
                             Ok(path) => {
-                                let op = wide("open");
-                                let file = wide(&path.to_string_lossy());
-                                unsafe {
-                                    windows_sys::Win32::UI::Shell::ShellExecuteW(
-                                        st.main_hwnd,
-                                        op.as_ptr(),
-                                        file.as_ptr(),
-                                        ptr::null(),
-                                        ptr::null(),
-                                        SW_SHOW,
-                                    );
+                                if let Err(err) =
+                                    crate::win_util::shell_open(&path.to_string_lossy(), None)
+                                {
+                                    st.last_info = err.clone();
+                                    show_pill_toast(st, ToastKind::Error, &err);
+                                    update_tray_icon(st);
                                 }
                             }
                             Err(err) => {
@@ -1912,7 +2014,14 @@ unsafe extern "system" fn main_wnd_proc(
                 st.notify_hwnd.store(0, Ordering::Release);
                 unsafe {
                     KillTimer(hwnd, TIMER_STATS_ID);
+                    if st.palette_hotkey_registered {
+                        UnregisterHotKey(hwnd, HOTKEY_ID_PALETTE);
+                        st.palette_hotkey_registered = false;
+                    }
                 }
+                HotkeyHook::set_confirm_active(false);
+                st.pending_confirm = None;
+                st.tts.stop();
                 st.recorder.take();
                 disarm_hands_free(st);
                 let _ = st.worker_tx.send(EngineCmd::Shutdown);
@@ -1984,6 +2093,9 @@ unsafe extern "system" fn dot_wnd_proc(
                     KillTimer(hwnd, TIMER_TOAST_ID);
                 }
                 with_state(|st| {
+                    if st.pending_confirm.take().is_some() {
+                        HotkeyHook::set_confirm_active(false);
+                    }
                     st.toast = None;
                     position_and_show_pill(st);
                 });
@@ -2186,6 +2298,8 @@ unsafe extern "system" fn dot_wnd_proc(
                 let color = match kind {
                     ToastKind::Command => rgb(0x2E, 0xCC, 0x71),
                     ToastKind::Error => rgb(0xFF, 0x5C, 0x5C),
+                    ToastKind::Confirm => rgb(0xFF, 0xB8, 0x4D),
+                    ToastKind::Llm => rgb(0xA7, 0x8B, 0xFA),
                     ToastKind::Transcript => rgb(0x6C, 0xB4, 0xEE),
                 };
                 let brush = CreateSolidBrush(color);
@@ -2275,6 +2389,21 @@ unsafe extern "system" fn dot_wnd_proc(
     }
 }
 
+unsafe fn dlg_is_checked(hwnd: HWND, id: isize) -> bool {
+    unsafe {
+        let ctrl = windows_sys::Win32::UI::WindowsAndMessaging::GetDlgItem(hwnd, id as i32);
+        windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(ctrl, BM_GETCHECK, 0, 0)
+            == BST_CHECKED as isize
+    }
+}
+
+unsafe fn dlg_combo_sel(hwnd: HWND, id: isize) -> i32 {
+    unsafe {
+        let ctrl = windows_sys::Win32::UI::WindowsAndMessaging::GetDlgItem(hwnd, id as i32);
+        windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(ctrl, CB_GETCURSEL, 0, 0) as i32
+    }
+}
+
 unsafe extern "system" fn settings_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -2347,104 +2476,16 @@ unsafe extern "system" fn settings_wnd_proc(
                 IDC_BTN_SAVE => {
                     HotkeyHook::set_capturing(false);
                     with_state(|st| {
-                        let hold_checked = unsafe {
-                            let r = windows_sys::Win32::UI::WindowsAndMessaging::GetDlgItem(
-                                hwnd,
-                                IDC_TALK_HOLD as i32,
-                            );
-                            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
-                                r,
-                                BM_GETCHECK,
-                                0,
-                                0,
-                            ) == BST_CHECKED as isize
-                        };
-                        let lang_idx = unsafe {
-                            let cb = windows_sys::Win32::UI::WindowsAndMessaging::GetDlgItem(
-                                hwnd,
-                                IDC_LANG_COMBO as i32,
-                            );
-                            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
-                                cb,
-                                CB_GETCURSEL,
-                                0,
-                                0,
-                            ) as i32
-                        };
-                        let out_idx = unsafe {
-                            let cb = windows_sys::Win32::UI::WindowsAndMessaging::GetDlgItem(
-                                hwnd,
-                                IDC_OUT_COMBO as i32,
-                            );
-                            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
-                                cb,
-                                CB_GETCURSEL,
-                                0,
-                                0,
-                            ) as i32
-                        };
-
-                        let smart_checked = unsafe {
-                            let cb = windows_sys::Win32::UI::WindowsAndMessaging::GetDlgItem(
-                                hwnd,
-                                IDC_SMART_FORMAT as i32,
-                            );
-                            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
-                                cb,
-                                BM_GETCHECK,
-                                0,
-                                0,
-                            ) == BST_CHECKED as isize
-                        };
-                        let auto_pause_checked = unsafe {
-                            let cb = windows_sys::Win32::UI::WindowsAndMessaging::GetDlgItem(
-                                hwnd,
-                                IDC_AUTO_PAUSE as i32,
-                            );
-                            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
-                                cb,
-                                BM_GETCHECK,
-                                0,
-                                0,
-                            ) == BST_CHECKED as isize
-                        };
-                        let debug_log_idx = unsafe {
-                            let cb = windows_sys::Win32::UI::WindowsAndMessaging::GetDlgItem(
-                                hwnd,
-                                IDC_DEBUG_COMBO as i32,
-                            );
-                            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
-                                cb,
-                                CB_GETCURSEL,
-                                0,
-                                0,
-                            ) as i32
-                        };
+                        let hold_checked = unsafe { dlg_is_checked(hwnd, IDC_TALK_HOLD) };
+                        let lang_idx = unsafe { dlg_combo_sel(hwnd, IDC_LANG_COMBO) };
+                        let out_idx = unsafe { dlg_combo_sel(hwnd, IDC_OUT_COMBO) };
+                        let smart_checked = unsafe { dlg_is_checked(hwnd, IDC_SMART_FORMAT) };
+                        let auto_pause_checked = unsafe { dlg_is_checked(hwnd, IDC_AUTO_PAUSE) };
+                        let debug_log_idx = unsafe { dlg_combo_sel(hwnd, IDC_DEBUG_COMBO) };
                         let debug_log_level = DebugLogLevel::from_index(debug_log_idx);
-                        let flow_launcher_checked = unsafe {
-                            let cb = windows_sys::Win32::UI::WindowsAndMessaging::GetDlgItem(
-                                hwnd,
-                                IDC_FLOW_LAUNCHER as i32,
-                            );
-                            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
-                                cb,
-                                BM_GETCHECK,
-                                0,
-                                0,
-                            ) == BST_CHECKED as isize
-                        };
-                        let result_pill_checked = unsafe {
-                            let cb = windows_sys::Win32::UI::WindowsAndMessaging::GetDlgItem(
-                                hwnd,
-                                IDC_RESULT_PILL as i32,
-                            );
-                            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
-                                cb,
-                                BM_GETCHECK,
-                                0,
-                                0,
-                            ) == BST_CHECKED as isize
-                        };
+                        let flow_launcher_checked = unsafe { dlg_is_checked(hwnd, IDC_FLOW_LAUNCHER) };
+                        let result_pill_checked = unsafe { dlg_is_checked(hwnd, IDC_RESULT_PILL) };
+                        let tts_confirm_checked = unsafe { dlg_is_checked(hwnd, IDC_TTS_CONFIRM) };
 
                         let prev_lang = st.config.lang_mode.clone();
                         st.config.hotkey_vk = st.pending_vk;
@@ -2458,12 +2499,17 @@ unsafe extern "system" fn settings_wnd_proc(
                         st.config.debug_log = debug_log_level;
                         st.config.flow_launcher_enabled = flow_launcher_checked;
                         st.config.show_result_pill = result_pill_checked;
+                        st.config.tts_confirm_commands = tts_confirm_checked;
+                        if !tts_confirm_checked {
+                            st.tts.stop();
+                        }
                         if !result_pill_checked {
                             st.toast = None;
                             position_and_show_pill(st);
                         }
                         st.debug_logger.set_level(debug_log_level);
                         sync_debug_stats_timer(st);
+                        sync_palette_hotkey(st);
                         sync_hf_runtime_cfg(st);
                         st.capturing_key = false;
 

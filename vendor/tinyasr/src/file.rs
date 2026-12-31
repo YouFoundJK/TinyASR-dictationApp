@@ -39,6 +39,7 @@ pub struct Transcription<'m> {
     beam: usize,
     open0: usize,        // global frame where the next piece starts
     ctx: usize,          // frames of left context for it
+    cut_tail: Vec<(f64, String)>, // last words of previous piece for seam dedup when ctx > 0
     eou_tried_to: usize, // global frame up to which EOU was already checked for the current `open0`
     ended: bool,
     last_end: f64, // end of the last word given out (s)
@@ -59,7 +60,7 @@ impl<'m> Transcription<'m> {
         Ok(Transcription {
             m, audio: Vec::new(), vf: Vec::new(), base_frame: 0, total_samples: 0, audio_eof: false,
             vad: VadState::new(), vad_in: false, vad_done: 0,
-            lang, beam: beam.max(1), open0: 0, ctx: 0, eou_tried_to: 0, ended: true, last_end: 0.0,
+            lang, beam: beam.max(1), open0: 0, ctx: 0, cut_tail: Vec::new(), eou_tried_to: 0, ended: true, last_end: 0.0,
             para: crate::tinypar::ParaState::new(), pending: alloc::collections::VecDeque::new(),
             ctx_graph: None, eof: false,
         })
@@ -344,9 +345,46 @@ impl Transcription<'_> {
             } else {
                 tk.iter().map(|t| Token { frame: map[(t.frame as usize).min(map.len() - 1)] as u32, ..*t }).collect()
             };
-            // the left context's own words are dropped
-            let o0 = (self.open0 as i64 * FR) as f64 / SR as f64 - 0.02;
-            let mut ws: Vec<W> = words(&self.m.asr.pieces, &tk, 0.0).into_iter().filter(|w| w.t >= o0).collect();
+            // Anchor-aligned continuation after a left-context cut (prevents dropping words when timestamps shift slightly).
+            let open0_s = (self.open0 as i64 * FR) as f64 / SR as f64;
+            let o0 = open0_s - 0.02;
+            let all_ws = words(&self.m.asr.pieces, &tk, 0.0);
+            let mut ws: Vec<W> = if !self.cut_tail.is_empty() {
+                let anchor = self.cut_tail.iter().rev().find_map(|(last_te, last_norm)| {
+                    if last_norm.is_empty() {
+                        return None;
+                    }
+                    all_ws.iter().enumerate().rev().find_map(|(idx, w)| {
+                        let in_win = w.t >= open0_s - 0.80 && w.t <= open0_s + 0.45;
+                        (in_win && (w.te - *last_te).abs() < 0.45 && crate::text::norm(&w.w) == *last_norm)
+                            .then_some(idx)
+                    })
+                });
+                if let Some(idx) = anchor {
+                    all_ws.into_iter().skip(idx + 1).collect()
+                } else {
+                    let soft_o0 = open0_s - 0.20;
+                    all_ws
+                        .into_iter()
+                        .filter(|w| {
+                            if w.t < soft_o0 {
+                                return false;
+                            }
+                            if w.t < o0 + 0.16 {
+                                let nw = crate::text::norm(&w.w);
+                                if self.cut_tail.iter().any(|(te, prev)| {
+                                    !prev.is_empty() && nw == *prev && (w.te - *te).abs() < 0.40
+                                }) {
+                                    return false;
+                                }
+                            }
+                            true
+                        })
+                        .collect()
+                }
+            } else {
+                all_ws.into_iter().filter(|w| w.t >= o0).collect()
+            };
             if let (Some(t), Some(w)) = (heard, ws.last_mut()) {
                 heard_until(w, t);
             }
@@ -381,6 +419,9 @@ impl Transcription<'_> {
             if ws.is_empty() {
                 self.open0 = next;
                 self.ctx = ctx;
+                if ctx == 0 {
+                    self.cut_tail.clear();
+                }
                 self.eou_tried_to = 0;
                 self.drain_old();
                 continue;
@@ -389,6 +430,14 @@ impl Transcription<'_> {
             if self.ended {
                 ws[0].w = cap(&ws[0].w);
             }
+            self.cut_tail = if ctx > 0 {
+                ws[ws.len().saturating_sub(3)..]
+                    .iter()
+                    .map(|w| (w.te, crate::text::norm(&w.w)))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let out = self.out(&balance_quotes(ws));
             self.open0 = next;
             self.ctx = ctx;

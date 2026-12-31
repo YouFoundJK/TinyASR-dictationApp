@@ -1,32 +1,31 @@
 use std::mem::size_of;
-use std::path::Path;
 use std::ptr;
 use std::thread;
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE};
+use windows_sys::Win32::Foundation::{GlobalFree, HANDLE};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
 };
-use windows_sys::Win32::System::Threading::{
-    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, LASTINPUTINFO, SendInput, VK_CONTROL, VK_ESCAPE,
-    VK_MEDIA_PLAY_PAUSE, VK_RETURN, VK_SHIFT, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
+    VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_RETURN, VK_SHIFT,
+    VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GUITHREADINFO, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
 };
 
 use crate::config::OutputMode;
+use crate::win_util::query_process_image_path;
 
 const CF_UNICODETEXT: u32 = 13;
 const VK_A: u16 = 0x41;
+const VK_C: u16 = 0x43;
 const VK_V: u16 = 0x56;
 
 #[allow(dead_code)]
@@ -68,6 +67,34 @@ pub fn deliver_text_ex(text: &str, mode: OutputMode, leading_space: bool) -> Res
 
 pub fn send_media_play_pause() -> Result<(), String> {
     send_extended_key(VK_MEDIA_PLAY_PAUSE)
+}
+
+pub fn send_media_next() -> Result<(), String> {
+    send_extended_key(VK_MEDIA_NEXT_TRACK)
+}
+
+pub fn send_media_prev() -> Result<(), String> {
+    send_extended_key(VK_MEDIA_PREV_TRACK)
+}
+
+pub fn set_clipboard_text_pub(text: &str) -> Result<(), String> {
+    set_clipboard_text(text)
+}
+
+/// Copies the currently selected text in the foreground window without clobbering the user's clipboard.
+pub fn copy_selection_text() -> Result<String, String> {
+    let saved = get_clipboard_text();
+    let _ = set_clipboard_text("");
+    send_hotkey(&[VK_CONTROL], VK_C)?;
+    thread::sleep(Duration::from_millis(85));
+    let copied = get_clipboard_text().unwrap_or_default();
+    if let Some(prev) = saved {
+        let _ = set_clipboard_text(&prev);
+    }
+    if copied.trim().is_empty() {
+        return Err("No selected text captured.".to_string());
+    }
+    Ok(copied)
 }
 
 pub fn send_volume_mute() -> Result<(), String> {
@@ -331,7 +358,8 @@ pub fn classify_focus_names(
         "ConsoleWindowClass"
         | "CASCADIA_HOSTING_WINDOW_CLASS"
         | "mintty"
-        | "VirtualConsoleClass" => return FocusKind::TextInput,
+        | "VirtualConsoleClass"
+        | "TinyAsrPaletteWnd" => return FocusKind::TextInput,
         "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "CabinetWClass" => {
             return FocusKind::NonText;
         }
@@ -369,28 +397,9 @@ fn window_class_name(hwnd: windows_sys::Win32::Foundation::HWND) -> String {
 }
 
 fn process_file_name(pid: u32) -> String {
-    if pid == 0 {
-        return String::new();
-    }
-    unsafe {
-        let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if proc.is_null() {
-            return String::new();
-        }
-        let mut buf = [0u16; 512];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(proc, 0, buf.as_mut_ptr(), &mut len);
-        CloseHandle(proc);
-        if ok == 0 || len == 0 {
-            return String::new();
-        }
-        let full = String::from_utf16_lossy(&buf[..len as usize]);
-        Path::new(&full)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_string()
-    }
+    query_process_image_path(pid)
+        .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(String::from))
+        .unwrap_or_default()
 }
 
 pub fn detect_focus_kind() -> FocusKind {
@@ -450,6 +459,10 @@ mod tests {
         );
         assert_eq!(
             classify_focus_names(false, "", "HwndWrapper[Flow.Launcher;;]", "Flow.Launcher.exe"),
+            FocusKind::TextInput
+        );
+        assert_eq!(
+            classify_focus_names(false, "", "TinyAsrPaletteWnd", "tinyasr-dictate.exe"),
             FocusKind::TextInput
         );
         assert_eq!(

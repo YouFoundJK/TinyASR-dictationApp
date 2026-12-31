@@ -12,11 +12,14 @@ use crate::config::is_modifier_vk;
 pub const WM_APP_HOTKEY_DOWN: u32 = WM_APP + 1;
 pub const WM_APP_HOTKEY_UP: u32 = WM_APP + 2;
 pub const WM_APP_KEY_CAPTURED: u32 = WM_APP + 3;
+pub const WM_APP_CONFIRM_KEY: u32 = WM_APP + 4;
 
+const VK_RETURN: u32 = 0x0D;
 const VK_ESCAPE: u32 = 0x1B;
 
 static HOTKEY_VK: AtomicU32 = AtomicU32::new(0x77); // F8
 static CAPTURING: AtomicBool = AtomicBool::new(false);
+static CONFIRM_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
 static IS_DOWN: AtomicBool = AtomicBool::new(false);
 static HOOK_HANDLE: AtomicIsize = AtomicIsize::new(0);
@@ -28,6 +31,7 @@ impl HotkeyHook {
         TARGET_HWND.store(hwnd as isize, Ordering::SeqCst);
         HOTKEY_VK.store(initial_vk, Ordering::SeqCst);
         CAPTURING.store(false, Ordering::SeqCst);
+        CONFIRM_ACTIVE.store(false, Ordering::SeqCst);
         IS_DOWN.store(false, Ordering::SeqCst);
 
         let hook: HHOOK = unsafe {
@@ -50,6 +54,14 @@ impl HotkeyHook {
         if enabled {
             IS_DOWN.store(false, Ordering::SeqCst);
         }
+    }
+
+    pub fn set_confirm_active(enabled: bool) {
+        CONFIRM_ACTIVE.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn is_confirm_active() -> bool {
+        CONFIRM_ACTIVE.load(Ordering::Acquire)
     }
 }
 
@@ -86,6 +98,23 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 unsafe {
                     PostMessageW(hwnd, WM_APP_KEY_CAPTURED, captured as WPARAM, 0);
                 }
+            }
+            return 1;
+        }
+
+        if CONFIRM_ACTIVE.load(Ordering::Relaxed)
+            && is_down_msg
+            && (vk == VK_RETURN || vk == VK_ESCAPE)
+            && !hwnd.is_null()
+        {
+            CONFIRM_ACTIVE.store(false, Ordering::SeqCst);
+            unsafe {
+                PostMessageW(
+                    hwnd,
+                    WM_APP_CONFIRM_KEY,
+                    usize::from(vk == VK_RETURN),
+                    0,
+                );
             }
             return 1;
         }
