@@ -4,8 +4,12 @@
 # Downloaded TinyASR model weights (~125 MiB; fetch via scripts/download_models.ps1)
 /models/
 
-# Local user settings
+# Opt-in local training audio & transcripts
+/training_data/
+
+# Local user settings & secrets
 tinyjarvis.cfg
+.env
 
 # Logs and OS metadata
 *.log

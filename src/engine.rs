@@ -376,11 +376,23 @@ impl AsrEngine {
         models.end_of_turn(audio, target)
     }
 
+    #[cfg(test)]
     pub fn transcribe(
         &mut self,
         audio: &[f32],
         lang_mode: &str,
         lid_langs: &[String],
+    ) -> Result<(String, String), String> {
+        self.transcribe_with_context(audio, lang_mode, lid_langs, &[], 0.0)
+    }
+
+    pub fn transcribe_with_context(
+        &mut self,
+        audio: &[f32],
+        lang_mode: &str,
+        lid_langs: &[String],
+        hotwords: &[String],
+        hotwords_score: f32,
     ) -> Result<(String, String), String> {
         if audio.len() < MIN_AUDIO_SAMPLES {
             return Ok((String::new(), String::new()));
@@ -396,6 +408,10 @@ impl AsrEngine {
         let models = self.ensure_pack_path(&asr_path)?;
         let mut tx = tinyasr::Transcription::new(models, &lang_code, tinyasr::DEFAULT_BEAM)
             .map_err(|e| format!("Failed to start transcription ({lang_code}): {e}"))?;
+        if !hotwords.is_empty() {
+            let refs: Vec<&str> = hotwords.iter().map(String::as_str).collect();
+            tx.set_context_phrases(&refs, hotwords_score);
+        }
         // 500 ms static trailing silence lets Zipformer2 flush short 1-2 word utterances and final syllables.
         static TAIL_SILENCE: [f32; 8_000] = [0.0; 8_000];
         tx.push(audio);
@@ -444,18 +460,26 @@ pub fn spawn_worker(
             let cfg_path = Config::config_path();
             let mut cached_cfg_mtime: Option<std::time::SystemTime> = None;
             let mut live_cfg = Config::default();
+            let mut cached_hotwords: Vec<String> = Vec::new();
             let reload_live_cfg = |path: &Path,
                                    cached_mtime: &mut Option<std::time::SystemTime>,
-                                   target: &mut Config| {
+                                   target: &mut Config,
+                                   hotwords: &mut Vec<String>| {
                 let mtime = crate::launcher::catalog::file_mtime(path);
                 if mtime != *cached_mtime {
                     *cached_mtime = mtime;
                     if let Ok(text) = std::fs::read_to_string(path) {
                         *target = Config::parse_str(&text);
+                        *hotwords = target.hotword_phrases();
                     }
                 }
             };
-            reload_live_cfg(&cfg_path, &mut cached_cfg_mtime, &mut live_cfg);
+            reload_live_cfg(
+                &cfg_path,
+                &mut cached_cfg_mtime,
+                &mut live_cfg,
+                &mut cached_hotwords,
+            );
             let mut command_table = crate::launcher::CommandTable::new(live_cfg.bookmarks_enabled);
 
             while let Ok(cmd) = rx.recv() {
@@ -501,11 +525,41 @@ pub fn spawn_worker(
                             counter: (source == TranscribeSource::HandsFree)
                                 .then_some(pending_hf_jobs.as_ref()),
                         };
+                        reload_live_cfg(
+                            &cfg_path,
+                            &mut cached_cfg_mtime,
+                            &mut live_cfg,
+                            &mut cached_hotwords,
+                        );
                         let t0 = Instant::now();
-                        match engine.transcribe(&audio, &lang_mode, &lid_langs) {
+                        match engine.transcribe_with_context(
+                            &audio,
+                            &lang_mode,
+                            &lid_langs,
+                            &cached_hotwords,
+                            live_cfg.hotwords_score,
+                        ) {
                             Ok((raw_text, lang)) => {
                                 let infer_ms = t0.elapsed().as_millis();
-                                reload_live_cfg(&cfg_path, &mut cached_cfg_mtime, &mut live_cfg);
+                                let maybe_collect = |kind: &str, formatted_text: &str| {
+                                    if live_cfg.collect_audio && !raw_text.is_empty() {
+                                        if let Err(err) = crate::collector::record_clip(
+                                            &crate::collector::ClipRecord {
+                                                audio: &audio,
+                                                raw_text: &raw_text,
+                                                formatted_text,
+                                                lang: &lang,
+                                                source: source.as_str(),
+                                                kind,
+                                                infer_ms,
+                                                hotwords_count: cached_hotwords.len(),
+                                                hotwords_score: live_cfg.hotwords_score,
+                                            },
+                                        ) {
+                                            debug_logger.log("COLLECT_ERR", &err);
+                                        }
+                                    }
+                                };
 
                                 // Fast-path voice barge-in to silence TTS or answer Tier-B confirm prompt.
                                 let norm_utt = normalize_cmd_text(&raw_text);
@@ -516,6 +570,7 @@ pub fn spawn_worker(
                                     )
                                 {
                                     tts.stop();
+                                    maybe_collect("command", &raw_text);
                                     post_status(
                                         notify_hwnd.load(Ordering::Acquire),
                                         STATUS_DONE,
@@ -538,6 +593,7 @@ pub fn spawn_worker(
                                         );
                                     if confirm_yes || confirm_no {
                                         HotkeyHook::set_confirm_active(false);
+                                        maybe_collect("command", &raw_text);
                                         let hwnd = notify_hwnd.load(Ordering::Acquire) as HWND;
                                         if !hwnd.is_null() {
                                             unsafe {
@@ -558,6 +614,7 @@ pub fn spawn_worker(
                                     &live_cfg.enter_phrases,
                                     &live_cfg.escape_phrases,
                                 ) {
+                                    maybe_collect("command", &raw_text);
                                     chatter_strikes.store(0, Ordering::Release);
                                     match cmd {
                                         ControlCmd::WakeUpListener => {
@@ -674,6 +731,7 @@ pub fn spawn_worker(
                                     hf_needs_leading_space = false;
                                     hf_sentence_open = false;
                                     hf_last_chunk_at = None;
+                                    maybe_collect("command", &raw_text);
                                     chatter_strikes.store(0, Ordering::Release);
                                     let need_flow = live_cfg.launcher_backend == LauncherBackend::Flow;
                                     if need_flow
@@ -800,6 +858,7 @@ pub fn spawn_worker(
                                     t
                                 };
                                 let chars = text.chars().count();
+                                maybe_collect("dictation", &text);
                                 if source == TranscribeSource::HandsFree
                                     && skip_paste_if_plain
                                     && !text.is_empty()
@@ -1413,5 +1472,239 @@ mod tests {
             growth < 10.0,
             "Unexpected Private RAM growth across 10 cycles: {growth:+.2} MiB"
         );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_prototype_model_vs_stock() {
+        use crate::json::{JsonParser, JsonVal};
+
+        fn norm_words(s: &str) -> Vec<String> {
+            let mut out = Vec::new();
+            let mut cur = String::new();
+            for ch in s.chars() {
+                if ch.is_ascii_alphanumeric() {
+                    cur.push(ch.to_ascii_lowercase());
+                } else if ch.is_ascii_whitespace() {
+                    if !cur.is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                    }
+                }
+            }
+            if !cur.is_empty() {
+                out.push(cur);
+            }
+            out
+        }
+
+        fn edit_distance(a: &[String], b: &[String]) -> usize {
+            let mut dp: Vec<usize> = (0..=b.len()).collect();
+            for (i, x) in a.iter().enumerate() {
+                let mut prev = dp[0];
+                dp[0] = i + 1;
+                for (j, y) in b.iter().enumerate() {
+                    let cur = dp[j + 1];
+                    let cost = usize::from(x != y);
+                    dp[j + 1] = (dp[j + 1] + 1).min(dp[j] + 1).min(prev + cost);
+                    prev = cur;
+                }
+            }
+            dp[b.len()]
+        }
+
+        fn load_wav_f32(path: &Path) -> Vec<f32> {
+            let bytes = std::fs::read(path).expect("wav file must be readable");
+            assert!(bytes.len() > 44, "wav too short: {}", path.display());
+            // Find the "data" chunk cleanly (falls back to offset 44)
+            let mut pos = 12usize;
+            let mut data_slice: &[u8] = &bytes[44..];
+            while pos + 8 <= bytes.len() {
+                let id = &bytes[pos..pos + 4];
+                let sz = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+                if id == b"data" {
+                    let end = (pos + 8 + sz).min(bytes.len());
+                    data_slice = &bytes[pos + 8..end];
+                    break;
+                }
+                pos += 8 + sz;
+            }
+            data_slice
+                .chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+                .collect()
+        }
+
+        let base = Path::new("training_data");
+        let comp_path = base.join("comparison.jsonl");
+        let raw_comp =
+            std::fs::read_to_string(&comp_path).expect("training_data/comparison.jsonl required");
+        let mut good: Vec<(String, String, f64, String)> = Vec::new();
+        for line in raw_comp.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let val = JsonParser::parse(line).expect("valid jsonl row");
+            let dur = val.get("duration").and_then(JsonVal::as_f64).unwrap_or(0.0);
+            let wtext = val
+                .get("whisper_text")
+                .and_then(JsonVal::as_str)
+                .unwrap_or("")
+                .trim();
+            let wlow = wtext.to_ascii_lowercase();
+            if !(0.5..=30.0).contains(&dur) || wtext.is_empty() || wlow == "*singing*" || wlow == "you" {
+                continue;
+            }
+            let id = val.get("id").and_then(JsonVal::as_str).unwrap_or("").to_string();
+            let rel = val
+                .get("audio_filepath")
+                .and_then(JsonVal::as_str)
+                .unwrap_or("")
+                .to_string();
+            good.push((id, rel, dur, wtext.to_string()));
+        }
+
+        let n_val = (good.len() / 7).max(10);
+        let val_clips = &good[good.len() - n_val..];
+        println!("Loaded {} held-out validation clips (from {} filtered)", val_clips.len(), good.len());
+
+        let wavs: Vec<Vec<f32>> = val_clips
+            .iter()
+            .map(|(_, rel, _, _)| load_wav_f32(&base.join(rel)))
+            .collect();
+
+        let vad_bytes = std::fs::read("models/silero_vad.onnx").expect("models/silero_vad.onnx");
+        let new_en_bytes = std::fs::read("models/en.tzf").expect("models/en.tzf");
+        let mut new_en_model = tinyasr::Models::load(tinyasr::Files {
+            asr: &new_en_bytes,
+            vad: &vad_bytes,
+        })
+        .expect("new en.tzf model load");
+        new_en_model.set_threads(4);
+        println!(
+            "tinyasr_version={} | new en.tzf has_pnc={} langs={:?}",
+            tinyasr::version(),
+            new_en_model.has_pnc(),
+            new_en_model.langs()
+        );
+
+        let stock_bytes = std::fs::read("models/en-ru-uk.tzf").ok();
+        let mut stock_model = stock_bytes.as_deref().map(|b| {
+            let mut m = tinyasr::Models::load(tinyasr::Files {
+                asr: b,
+                vad: &vad_bytes,
+            })
+            .expect("stock model load");
+            m.set_threads(4);
+            m
+        });
+
+        let proto_bytes = std::fs::read("training_data/exports/en-ru-uk-test.tzf").ok();
+        let mut proto_model = proto_bytes.as_deref().map(|b| {
+            let mut m = tinyasr::Models::load(tinyasr::Files {
+                asr: b,
+                vad: &vad_bytes,
+            })
+            .expect("prototype model load");
+            m.set_threads(4);
+            m
+        });
+
+        let hotwords: &[&str] = &[
+            "TinyASR",
+            "TinyJarvis",
+            "Parakeet",
+            "Hey System",
+            "SSH Chimera",
+            "Press enter",
+            "Fundamental Measure Theory",
+            "dipoles",
+            "quadrupoles",
+            "tetrahedral",
+            "short-range",
+            "repulsive",
+            "TIP3P",
+            "SPC/E",
+            "Lennard-Jones",
+            "Google Colab",
+            "ContextGraph",
+            "hotwords",
+            "Zipformer",
+            "WASAPI",
+        ];
+
+        let run_eval = |models: &tinyasr::Models, hw: &[&str], score: f32| -> (usize, usize, Vec<String>) {
+            static TAIL_SILENCE: [f32; 8_000] = [0.0; 8_000];
+            let mut tot_err = 0usize;
+            let mut tot_words = 0usize;
+            let mut hyps = Vec::with_capacity(val_clips.len());
+            for (i, (_, _, _, wtext)) in val_clips.iter().enumerate() {
+                let mut tx = tinyasr::Transcription::new(models, "en", tinyasr::DEFAULT_BEAM)
+                    .expect("Transcription::new");
+                if !hw.is_empty() {
+                    tx.set_context_phrases(hw, score);
+                }
+                tx.push(&wavs[i]);
+                tx.push(&TAIL_SILENCE);
+                tx.finish();
+                let mut out = String::new();
+                for words in tx {
+                    for word in words {
+                        if !out.is_empty() && !word.join {
+                            out.push(' ');
+                        }
+                        out.push_str(&word.text);
+                    }
+                }
+                let hyp = out.trim().to_string();
+                let rw = norm_words(wtext);
+                let hw_words = norm_words(&hyp);
+                tot_words += rw.len();
+                tot_err += edit_distance(&rw, &hw_words);
+                hyps.push(hyp);
+            }
+            (tot_err, tot_words, hyps)
+        };
+
+        let stock_res = stock_model.as_ref().map(|m| {
+            (run_eval(m, &[], 0.0), run_eval(m, hotwords, 1.5))
+        });
+        let proto_res = proto_model.as_ref().map(|m| {
+            (run_eval(m, &[], 0.0), run_eval(m, hotwords, 1.5))
+        });
+        let t_new = std::time::Instant::now();
+        let (e_new, w_new, h_new) = run_eval(&new_en_model, &[], 0.0);
+        let new_ms = t_new.elapsed().as_millis();
+        let (e_new_hw, w_new_hw, h_new_hw) = run_eval(&new_en_model, hotwords, 1.5);
+
+        println!("\n=== BENCHMARK (13 held-out validation clips) ===");
+        if let Some(((e_s, w_s, _), (e_sh, w_sh, _))) = &stock_res {
+            println!("old en-ru-uk      : {e_s:3}/{w_s} = {:.2}% WER", 100.0 * *e_s as f64 / *w_s as f64);
+            println!("old en-ru-uk + HW : {e_sh:3}/{w_sh} = {:.2}% WER", 100.0 * *e_sh as f64 / *w_sh as f64);
+        }
+        if let Some(((e_p, w_p, _), (e_ph, w_ph, _))) = &proto_res {
+            println!("proto FT          : {e_p:3}/{w_p} = {:.2}% WER", 100.0 * *e_p as f64 / *w_p as f64);
+            println!("proto FT + HW     : {e_ph:3}/{w_ph} = {:.2}% WER", 100.0 * *e_ph as f64 / *w_ph as f64);
+        }
+        println!("NEW en.tzf (TZF8) : {e_new:3}/{w_new} = {:.2}% WER ({new_ms} ms total)", 100.0 * e_new as f64 / w_new as f64);
+        println!("NEW en.tzf + HW   : {e_new_hw:3}/{w_new_hw} = {:.2}% WER", 100.0 * e_new_hw as f64 / w_new_hw as f64);
+
+        println!("\n=== PER-CLIP SIDE-BY-SIDE ===");
+        for (i, (id, _, dur, wtext)) in val_clips.iter().enumerate() {
+            println!("\n[{i:02}] {id} ({dur:.1}s)");
+            println!("  REF      : {wtext}");
+            if let Some(((_, _, h_s), (_, _, h_sh))) = &stock_res {
+                println!("  OLD      : {}", h_s[i]);
+                if h_sh[i] != h_s[i] {
+                    println!("  OLD+HW   : {}", h_sh[i]);
+                }
+            }
+            if let Some(((_, _, h_p), _)) = &proto_res {
+                println!("  PROTO    : {}", h_p[i]);
+            }
+            println!("  NEW en   : {}", h_new[i]);
+            if h_new_hw[i] != h_new[i] {
+                println!("  NEW+HW   : {}", h_new_hw[i]);
+            }
+        }
     }
 }

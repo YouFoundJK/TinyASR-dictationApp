@@ -55,7 +55,7 @@ flowchart LR
 ## Quick Start
 
 1. Download **`tinyjarvis-win64.zip`** from the latest [Releases](https://github.com/YouFoundJK/TinyASR-dictationApp/releases) page and extract it.
-2. Run **`tinyjarvis.exe`** — English (`en-ru-uk.tzf`), Silero VAD (`silero_vad.onnx`), and a starter `tinyjarvis.cfg` are bundled so everything works offline immediately.
+2. Run **`tinyjarvis.exe`** — English (`en.tzf`), Silero VAD (`silero_vad.onnx`), and a starter `tinyjarvis.cfg` are bundled so everything works offline immediately.
 3. Try the core workflows:
    - **Hold `F8`** to dictate (release to transcribe).
    - **Press `Alt+S`** to open the silent nighttime command palette.
@@ -206,7 +206,7 @@ TinyJarvis automatically discovers **any `.tzf` (or `.tzf.gz`) model pack** plac
 
 ```powershell
 # Example: English + French/German + Japanese (with auto language detection)
-powershell -ExecutionPolicy Bypass -File scripts\download_models.ps1 -Packs en-ru-uk,fr-de,ja -WithLid
+powershell -ExecutionPolicy Bypass -File scripts\download_models.ps1 -Packs en,fr-de,ja -WithLid
 ```
 
 To restrict auto-detection to a subset of installed languages (or pin one language so `tinylid.bin` stays unloaded):

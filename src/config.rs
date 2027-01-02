@@ -200,10 +200,15 @@ pub struct Config {
     pub tts_confirm_commands: bool,
     pub enter_phrases: Vec<String>,
     pub escape_phrases: Vec<String>,
+    /// Per-BPE-token log-prob bonus for `[hotwords]` ContextGraph biasing (default 1.3; 0 = library default).
+    pub hotwords_score: f32,
+    /// Opt-in local training data collector: writes 16 kHz WAV clips + `manifest.jsonl` under `training_data\`.
+    pub collect_audio: bool,
     pub raw_sites_section: String,
     pub raw_apps_section: String,
     pub raw_folders_section: String,
     pub raw_commands_section: String,
+    pub raw_hotwords_section: String,
     pub threads: usize,
 }
 
@@ -238,10 +243,13 @@ impl Default for Config {
             tts_confirm_commands: false,
             enter_phrases: default_enter_phrases(),
             escape_phrases: default_escape_phrases(),
+            hotwords_score: tinyasr::DEFAULT_CONTEXT_SCORE,
+            collect_audio: false,
             raw_sites_section: String::new(),
             raw_apps_section: String::new(),
             raw_folders_section: String::new(),
             raw_commands_section: String::new(),
+            raw_hotwords_section: String::new(),
             threads,
         }
     }
@@ -254,6 +262,7 @@ enum ActiveSection {
     Apps,
     Folders,
     Commands,
+    Hotwords,
     Other,
 }
 
@@ -277,6 +286,7 @@ impl Config {
         let mut apps_lines = Vec::new();
         let mut folders_lines = Vec::new();
         let mut commands_lines = Vec::new();
+        let mut hotwords_lines = Vec::new();
 
         for raw_line in contents.lines() {
             let line = raw_line.trim();
@@ -287,29 +297,31 @@ impl Config {
                     "apps" => ActiveSection::Apps,
                     "folders" => ActiveSection::Folders,
                     "commands" => ActiveSection::Commands,
+                    "hotwords" => ActiveSection::Hotwords,
                     _ => ActiveSection::Other,
                 };
                 continue;
             }
-            match section {
-                ActiveSection::Sites => {
-                    sites_lines.push(raw_line);
-                    continue;
+            if section != ActiveSection::Top {
+                if !line.is_empty()
+                    && !line.starts_with('#')
+                    && let Some((k, v)) = line.split_once('=')
+                {
+                    let k = k.trim().to_ascii_lowercase();
+                    let v = v.trim();
+                    if cfg.try_apply_top_level_kv(&k, v) {
+                        continue;
+                    }
                 }
-                ActiveSection::Apps => {
-                    apps_lines.push(raw_line);
-                    continue;
+                match section {
+                    ActiveSection::Sites => sites_lines.push(raw_line),
+                    ActiveSection::Apps => apps_lines.push(raw_line),
+                    ActiveSection::Folders => folders_lines.push(raw_line),
+                    ActiveSection::Commands => commands_lines.push(raw_line),
+                    ActiveSection::Hotwords => hotwords_lines.push(raw_line),
+                    ActiveSection::Other | ActiveSection::Top => {}
                 }
-                ActiveSection::Folders => {
-                    folders_lines.push(raw_line);
-                    continue;
-                }
-                ActiveSection::Commands => {
-                    commands_lines.push(raw_line);
-                    continue;
-                }
-                ActiveSection::Other => continue,
-                ActiveSection::Top => {}
+                continue;
             }
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -317,109 +329,7 @@ impl Config {
             if let Some((k, v)) = line.split_once('=') {
                 let k = k.trim().to_ascii_lowercase();
                 let v = v.trim();
-                match k.as_str() {
-                    "hotkey_vk" => {
-                        if let Ok(vk) = parse_vk(v)
-                            && vk != 0
-                        {
-                            cfg.hotkey_vk = vk;
-                        }
-                    }
-                    "talk_mode" => cfg.talk_mode = TalkMode::from_str(v),
-                    "lang_mode" => {
-                        let normalized = v.to_ascii_lowercase();
-                        if !normalized.is_empty() {
-                            cfg.lang_mode = normalized;
-                        }
-                    }
-                    "lid_langs" => {
-                        cfg.lid_langs = parse_csv_lower(v);
-                    }
-                    "output_mode" => cfg.output_mode = OutputMode::from_str(v),
-                    "smart_format" => {
-                        if let Some(b) = parse_bool(v) {
-                            cfg.smart_format = b;
-                        }
-                    }
-                    "auto_pause_media" => {
-                        if let Some(b) = parse_bool(v) {
-                            cfg.auto_pause_media = b;
-                        }
-                    }
-                    "hands_free_idle_sleep_mins" => {
-                        if let Ok(m) = v.parse::<u32>() {
-                            cfg.hands_free_idle_sleep_mins = m.min(1440);
-                        }
-                    }
-                    "hands_free_strict_speaker_gate" => {
-                        if let Some(b) = parse_bool(v) {
-                            cfg.hands_free_strict_speaker_gate = b;
-                        }
-                    }
-                    "debug_log" => {
-                        if let Some(lvl) = DebugLogLevel::from_str(v) {
-                            cfg.debug_log = lvl;
-                        }
-                    }
-                    "show_result_pill" => {
-                        if let Some(b) = parse_bool(v) {
-                            cfg.show_result_pill = b;
-                        }
-                    }
-                    "flow_launcher_enabled" | "commands_enabled" => {
-                        if let Some(b) = parse_bool(v) {
-                            cfg.flow_launcher_enabled = b;
-                        }
-                    }
-                    "launcher_backend" => cfg.launcher_backend = LauncherBackend::from_str(v),
-                    "flow_launcher_hotkey" | "command_hotkey" => {
-                        if !v.is_empty() {
-                            cfg.flow_launcher_hotkey = v.to_string();
-                        }
-                    }
-                    "palette_hotkey_enabled" => {
-                        if let Some(b) = parse_bool(v) {
-                            cfg.palette_hotkey_enabled = b;
-                        }
-                    }
-                    "flow_launcher_wake_words" | "wake_words" => {
-                        let words = parse_csv_lower(v);
-                        if !words.is_empty() {
-                            cfg.flow_launcher_wake_words = words;
-                        }
-                    }
-                    "earcons_enabled" => {
-                        if let Some(b) = parse_bool(v) {
-                            cfg.earcons_enabled = b;
-                        }
-                    }
-                    "bookmarks_enabled" => {
-                        if let Some(b) = parse_bool(v) {
-                            cfg.bookmarks_enabled = b;
-                        }
-                    }
-                    "llm_endpoint" => {
-                        if !v.is_empty() {
-                            cfg.llm_endpoint = v.to_string();
-                        }
-                    }
-                    "llm_model" => cfg.llm_model = v.to_string(),
-                    "tts_mode" => cfg.tts_mode = TtsMode::from_str(v),
-                    "tts_voice" => cfg.tts_voice = v.to_string(),
-                    "tts_confirm_commands" => {
-                        if let Some(b) = parse_bool(v) {
-                            cfg.tts_confirm_commands = b;
-                        }
-                    }
-                    "enter_phrases" => cfg.enter_phrases = parse_csv_lower(v),
-                    "escape_phrases" => cfg.escape_phrases = parse_csv_lower(v),
-                    "threads" => {
-                        if let Ok(t) = v.parse::<usize>() {
-                            cfg.threads = t.clamp(1, 8);
-                        }
-                    }
-                    _ => {}
-                }
+                let _ = cfg.try_apply_top_level_kv(&k, v);
             }
         }
 
@@ -427,7 +337,212 @@ impl Config {
         cfg.raw_apps_section = apps_lines.join("\n").trim_end().to_string();
         cfg.raw_folders_section = folders_lines.join("\n").trim_end().to_string();
         cfg.raw_commands_section = commands_lines.join("\n").trim_end().to_string();
+        cfg.raw_hotwords_section = hotwords_lines.join("\n").trim_end().to_string();
         cfg
+    }
+
+    /// Applies a known TinyJarvis top-level setting anywhere in `tinyjarvis.cfg`.
+    /// Returns `true` only when `k` is a known setting key and `v` parses cleanly for its type,
+    /// so user entries like `threads = https://threads.net` inside `[sites]` stay untouched.
+    fn try_apply_top_level_kv(&mut self, k: &str, v: &str) -> bool {
+        match k {
+            "hotkey_vk" => {
+                if let Ok(vk) = parse_vk(v)
+                    && vk != 0
+                {
+                    self.hotkey_vk = vk;
+                    return true;
+                }
+                false
+            }
+            "talk_mode" => match v.to_ascii_lowercase().as_str() {
+                "hold" | "toggle" | "press" => {
+                    self.talk_mode = TalkMode::from_str(v);
+                    true
+                }
+                _ => false,
+            },
+            "lang_mode" => {
+                let normalized = v.to_ascii_lowercase();
+                if !normalized.is_empty() {
+                    self.lang_mode = normalized;
+                }
+                true
+            }
+            "lid_langs" => {
+                self.lid_langs = parse_csv_lower(v);
+                true
+            }
+            "output_mode" => match v.to_ascii_lowercase().as_str() {
+                "autopaste" | "sendinput" | "type" | "direct" | "clipboard" | "copy" => {
+                    self.output_mode = OutputMode::from_str(v);
+                    true
+                }
+                _ => false,
+            },
+            "smart_format" => {
+                if let Some(b) = parse_bool(v) {
+                    self.smart_format = b;
+                    return true;
+                }
+                false
+            }
+            "auto_pause_media" => {
+                if let Some(b) = parse_bool(v) {
+                    self.auto_pause_media = b;
+                    return true;
+                }
+                false
+            }
+            "hands_free_idle_sleep_mins" => {
+                if let Ok(m) = v.parse::<u32>() {
+                    self.hands_free_idle_sleep_mins = m.min(1440);
+                    return true;
+                }
+                false
+            }
+            "hands_free_strict_speaker_gate" => {
+                if let Some(b) = parse_bool(v) {
+                    self.hands_free_strict_speaker_gate = b;
+                    return true;
+                }
+                false
+            }
+            "debug_log" => {
+                if let Some(lvl) = DebugLogLevel::from_str(v) {
+                    self.debug_log = lvl;
+                    return true;
+                }
+                false
+            }
+            "show_result_pill" => {
+                if let Some(b) = parse_bool(v) {
+                    self.show_result_pill = b;
+                    return true;
+                }
+                false
+            }
+            "flow_launcher_enabled" | "commands_enabled" => {
+                if let Some(b) = parse_bool(v) {
+                    self.flow_launcher_enabled = b;
+                    return true;
+                }
+                false
+            }
+            "launcher_backend" => match v.to_ascii_lowercase().as_str() {
+                "native" | "flow" | "flowlauncher" | "flow_launcher" => {
+                    self.launcher_backend = LauncherBackend::from_str(v);
+                    true
+                }
+                _ => false,
+            },
+            "flow_launcher_hotkey" | "command_hotkey" => {
+                if !v.is_empty() {
+                    self.flow_launcher_hotkey = v.to_string();
+                }
+                true
+            }
+            "palette_hotkey_enabled" => {
+                if let Some(b) = parse_bool(v) {
+                    self.palette_hotkey_enabled = b;
+                    return true;
+                }
+                false
+            }
+            "flow_launcher_wake_words" | "wake_words" => {
+                let words = parse_csv_lower(v);
+                if !words.is_empty() {
+                    self.flow_launcher_wake_words = words;
+                }
+                true
+            }
+            "earcons_enabled" => {
+                if let Some(b) = parse_bool(v) {
+                    self.earcons_enabled = b;
+                    return true;
+                }
+                false
+            }
+            "bookmarks_enabled" => {
+                if let Some(b) = parse_bool(v) {
+                    self.bookmarks_enabled = b;
+                    return true;
+                }
+                false
+            }
+            "llm_endpoint" => {
+                if !v.is_empty() {
+                    self.llm_endpoint = v.to_string();
+                }
+                true
+            }
+            "llm_model" => {
+                self.llm_model = v.to_string();
+                true
+            }
+            "tts_mode" => match v.to_ascii_lowercase().as_str() {
+                "voice_only" | "always" | "on" | "true" | "off" | "false" | "none" => {
+                    self.tts_mode = TtsMode::from_str(v);
+                    true
+                }
+                _ => false,
+            },
+            "tts_voice" => {
+                self.tts_voice = v.to_string();
+                true
+            }
+            "tts_confirm_commands" => {
+                if let Some(b) = parse_bool(v) {
+                    self.tts_confirm_commands = b;
+                    return true;
+                }
+                false
+            }
+            "enter_phrases" => {
+                self.enter_phrases = parse_csv_lower(v);
+                true
+            }
+            "escape_phrases" => {
+                self.escape_phrases = parse_csv_lower(v);
+                true
+            }
+            "hotwords_score" => {
+                if let Ok(score) = v.parse::<f32>()
+                    && score.is_finite()
+                {
+                    self.hotwords_score = score.clamp(0.0, 5.0);
+                    return true;
+                }
+                false
+            }
+            "collect_audio" => {
+                if let Some(b) = parse_bool(v) {
+                    self.collect_audio = b;
+                    return true;
+                }
+                false
+            }
+            "threads" => {
+                if let Ok(t) = v.parse::<usize>()
+                    && (1..=8).contains(&t)
+                {
+                    self.threads = t;
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Parses active hotword phrases from `[hotwords]` (one phrase per line; `#` lines ignored).
+    pub fn hotword_phrases(&self) -> Vec<String> {
+        self.raw_hotwords_section
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(String::from)
+            .collect()
     }
 
     pub fn read_sections(contents: &str) -> ConfigSections {
@@ -486,6 +601,15 @@ impl Config {
         } else {
             self.raw_commands_section.as_str()
         };
+        let hotwords_body = if self.raw_hotwords_section.trim().is_empty() {
+            "# Custom terminology & proper nouns for ContextGraph beam biasing (up to 64 phrases, hot-reloads on save)\n\
+             # One phrase per line. Best for rare words, acronyms, names, or 2-3 word terms (>= 2 BPE tokens).\n\
+             # TinyASR\n\
+             # Parakeet\n\
+             # Google Colab"
+        } else {
+            self.raw_hotwords_section.as_str()
+        };
 
         format!(
             "# TinyJarvis configuration\n\
@@ -514,6 +638,8 @@ impl Config {
              tts_confirm_commands={}\n\
              enter_phrases={}\n\
              escape_phrases={}\n\
+             hotwords_score={:.2}\n\
+             collect_audio={}\n\
              threads={}\n\
              \n\
              [sites]\n\
@@ -526,7 +652,10 @@ impl Config {
              {folders_body}\n\
              \n\
              [commands]\n\
-             {commands_body}\n",
+             {commands_body}\n\
+             \n\
+             [hotwords]\n\
+             {hotwords_body}\n",
             self.hotkey_vk,
             self.talk_mode.as_str(),
             self.lang_mode,
@@ -551,6 +680,8 @@ impl Config {
             self.tts_confirm_commands,
             self.enter_phrases.join(","),
             self.escape_phrases.join(","),
+            self.hotwords_score,
+            self.collect_audio,
             self.threads,
         )
     }
@@ -646,14 +777,19 @@ pub fn discover_model_packs(dir: &Path) -> Vec<DiscoveredPack> {
         }
     }
 
-    // Sort alphabetically, placing English packs (`en` or `en-*`) first.
+    // Sort alphabetically, placing English packs first and preferring dedicated single-language packs
+    // (e.g. `en.tzf` before `en-ru-uk.tzf`).
     packs.sort_by(|a, b| {
         let a_en = a.langs.iter().any(|l| l == "en");
         let b_en = b.langs.iter().any(|l| l == "en");
         match (a_en, b_en) {
             (true, false) => std::cmp::Ordering::Less,
             (false, true) => std::cmp::Ordering::Greater,
-            _ => a.file_name.cmp(&b.file_name),
+            _ => a
+                .langs
+                .len()
+                .cmp(&b.langs.len())
+                .then_with(|| a.file_name.cmp(&b.file_name)),
         }
     });
     packs
@@ -994,5 +1130,80 @@ mod tests {
         assert_eq!(cfg.hands_free_idle_sleep_mins, 25);
         assert!(!cfg.hands_free_strict_speaker_gate);
         assert_eq!(cfg.debug_log, DebugLogLevel::Off);
+        assert!(!cfg.collect_audio);
+        assert!((cfg.hotwords_score - tinyasr::DEFAULT_CONTEXT_SCORE).abs() < 1e-6);
+    }
+
+    #[test]
+    fn hotwords_and_collect_audio_roundtrip() {
+        let input = "\
+            hotwords_score=1.85\n\
+            collect_audio=true\n\
+            [hotwords]\n\
+            # comment line\n\
+            TinyASR\n\
+            \n\
+            Parakeet\n\
+            Google Colab\n\
+            C#\n";
+        let cfg = Config::parse_str(input);
+        assert!((cfg.hotwords_score - 1.85).abs() < 1e-5);
+        assert!(cfg.collect_audio);
+        assert_eq!(
+            cfg.hotword_phrases(),
+            vec!["TinyASR", "Parakeet", "Google Colab", "C#"]
+        );
+        let serialized = cfg.serialize();
+        assert!(serialized.contains("hotwords_score=1.85\n"));
+        assert!(serialized.contains("collect_audio=true\n"));
+        assert!(serialized.contains("[hotwords]\n"));
+        assert!(serialized.contains("Google Colab"));
+        assert!(serialized.contains("C#"));
+    }
+
+    #[test]
+    fn top_level_settings_work_anywhere_in_cfg_without_section_leaks() {
+        let input = "\
+            threads=4\n\
+            collect_audio=true\n\
+            [sites]\n\
+            threads = https://threads.net\n\
+            [commands]\n\
+            open code here = cmd:rscode \"{cwd}\"\n\
+            hotwords_score=1.8\n\
+            collect_audio=false\n\
+            [hotwords]\n\
+            TinyASR\n\
+            earcons_enabled=false\n\
+            Parakeet\n";
+        let cfg = Config::parse_str(input);
+        assert_eq!(cfg.threads, 4, "site named threads must not overwrite cfg.threads");
+        assert!(cfg.raw_sites_section.contains("https://threads.net"));
+        assert!((cfg.hotwords_score - 1.8).abs() < 1e-5);
+        assert!(!cfg.collect_audio, "later collect_audio=false must win");
+        assert!(!cfg.earcons_enabled);
+        assert!(cfg.raw_commands_section.contains("open code here"));
+        assert!(!cfg.raw_commands_section.contains("hotwords_score"));
+        assert!(!cfg.raw_commands_section.contains("collect_audio"));
+        assert_eq!(cfg.hotword_phrases(), vec!["TinyASR", "Parakeet"]);
+    }
+
+    #[test]
+    fn discover_model_packs_prefers_single_lang_en_pack() {
+        let dir = std::env::temp_dir().join(format!(
+            "tinyjarvis_packs_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("en-ru-uk.tzf"), b"").unwrap();
+        fs::write(dir.join("en.tzf"), b"").unwrap();
+        fs::write(dir.join("hi-mr-ur.tzf"), b"").unwrap();
+        let packs = discover_model_packs(&dir);
+        let names: Vec<&str> = packs.iter().map(|p| p.file_name.as_str()).collect();
+        assert_eq!(names, vec!["en.tzf", "en-ru-uk.tzf", "hi-mr-ur.tzf"]);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

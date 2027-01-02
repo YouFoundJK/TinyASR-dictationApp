@@ -3,6 +3,7 @@
 mod aec;
 mod audio;
 mod bootstrap;
+mod collector;
 mod config;
 mod debug_log;
 mod earcon;

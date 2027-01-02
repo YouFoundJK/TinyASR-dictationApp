@@ -937,6 +937,30 @@ mod tests {
             })
         );
 
+        let setup_alarm =
+            resolve_action("Set up alarm in five minutes", &cat, None, &mut fake_cwd).unwrap();
+        assert_eq!(
+            setup_alarm.action,
+            NativeAction::AlarmSchedule(AlarmSpec {
+                time: AlarmTime::RelativeSecs(300),
+                is_alarm: true,
+                task: "alarm".to_string(),
+                summary_time: "in 5 minutes".to_string(),
+            })
+        );
+
+        let wake_up =
+            resolve_action("set a wake up alarm for 7 am", &cat, None, &mut fake_cwd).unwrap();
+        assert_eq!(
+            wake_up.action,
+            NativeAction::AlarmSchedule(AlarmSpec {
+                time: AlarmTime::LocalClock { hour: 7, minute: 0 },
+                is_alarm: true,
+                task: "set a wake up".to_string(),
+                summary_time: "7 am".to_string(),
+            })
+        );
+
         let ssh = resolve_action("ssh camera", &cat, None, &mut fake_cwd).unwrap();
         assert_eq!(ssh.action, NativeAction::OpenSsh { host: "chimera".to_string() });
 

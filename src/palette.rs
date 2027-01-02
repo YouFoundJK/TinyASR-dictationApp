@@ -55,6 +55,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::System::Time::FileTimeToSystemTime;
 use windows_sys::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
@@ -207,10 +208,73 @@ fn format_filetime_local_hm(universal_time: i64) -> String {
     "??:??".to_string()
 }
 
+const MAX_SCHEDULED_TOAST_ID_LEN: usize = 15;
+const TICKS_PER_SEC: i64 = 10_000_000;
+
 fn scheduled_toast_id(ft: i64, task: &str) -> String {
-    // Windows caps ScheduledToastNotification.Id at 16 characters; mix task hash to avoid collisions.
-    let mix = ((ft as u64 / 10_000) ^ fnv1a_64(task)) & 0x00FF_FFFF_FFFF_FFFF;
-    format!("ta{mix:014x}")
+    // Windows ScheduledToastNotification.Id accepts at most 15 UTF-16 code units
+    // (16-WCHAR internal buffer including NUL; 16 chars fails with 0x803E0120).
+    let mut mix = (ft as u64) ^ fnv1a_64(task);
+    mix ^= mix >> 33;
+    mix = mix.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    mix ^= mix >> 33;
+    mix &= 0x000F_FFFF_FFFF_FFFF;
+    format!("ta{mix:013x}")
+}
+
+fn current_utc_filetime_100ns() -> i64 {
+    unsafe {
+        let mut ft: FILETIME = zeroed();
+        GetSystemTimeAsFileTime(&mut ft);
+        (((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)) as i64
+    }
+}
+
+fn build_scheduled_toast(
+    ft: i64,
+    is_alarm: bool,
+    task: &str,
+) -> Result<(ScheduledToastNotification, &'static str, String), String> {
+    let title = if is_alarm { "Alarm" } else { "Reminder" };
+    let task_trimmed = task.trim();
+    let task_clean = if task_trimmed.is_empty() {
+        title
+    } else {
+        task_trimmed
+    };
+    let scenario = if is_alarm { "alarm" } else { "reminder" };
+    let audio = if is_alarm {
+        r#"<audio src="ms-winsoundevent:Notification.Looping.Alarm" loop="true"/>"#
+    } else {
+        r#"<audio src="ms-winsoundevent:Notification.Reminder"/>"#
+    };
+    let xml_str = format!(
+        r#"<toast scenario="{scenario}"><visual><binding template="ToastGeneric"><text>{title}</text><text>{}</text></binding></visual>{audio}<actions><input id="snoozeTime" type="selection" title="Snooze" defaultInput="5"><selection id="5" content="5 min"/><selection id="15" content="15 min"/><selection id="60" content="1 hr"/></input><action activationType="system" arguments="snooze" hint-inputId="snoozeTime" content=""/><action activationType="system" arguments="dismiss" content=""/></actions></toast>"#,
+        xml_escape(task_clean)
+    );
+
+    let now_ft = current_utc_filetime_100ns();
+    let safe_ft = ft.max(now_ft + 2 * TICKS_PER_SEC);
+
+    let doc = XmlDocument::new().map_err(|e| format!("XmlDocument::new failed: {e}"))?;
+    doc.LoadXml(&HSTRING::from(xml_str))
+        .map_err(|e| format!("LoadXml failed: {e}"))?;
+
+    let toast = ScheduledToastNotification::CreateScheduledToastNotification(
+        &doc,
+        DateTime {
+            UniversalTime: safe_ft,
+        },
+    )
+    .map_err(|e| format!("CreateScheduledToastNotification failed: {e}"))?;
+
+    let id = scheduled_toast_id(safe_ft, task_clean);
+    debug_assert!(id.len() <= MAX_SCHEDULED_TOAST_ID_LEN);
+    toast
+        .SetId(&HSTRING::from(id))
+        .map_err(|e| format!("SetId failed: {e}"))?;
+
+    Ok((toast, title, task_clean.to_string()))
 }
 
 fn cmd_alarm_add(args: &[String]) -> Result<String, String> {
@@ -222,38 +286,13 @@ fn cmd_alarm_add(args: &[String]) -> Result<String, String> {
         .map_err(|_| "Invalid FILETIME argument".to_string())?;
     let is_alarm = args[1] == "1";
     let task = args[2..].join(" ");
-    let title = if is_alarm { "Alarm" } else { "Reminder" };
-    let scenario = if is_alarm { "alarm" } else { "reminder" };
-    let audio = if is_alarm {
-        r#"<audio src="ms-winsoundevent:Notification.Looping.Alarm" loop="true"/>"#
-    } else {
-        r#"<audio src="ms-winsoundevent:Notification.Reminder"/>"#
-    };
-    let xml_str = format!(
-        r#"<toast scenario="{scenario}"><visual><binding template="ToastGeneric"><text>{title}</text><text>{}</text></binding></visual>{audio}<actions><input id="snoozeTime" type="selection" title="Snooze" defaultInput="5"><selection id="5" content="5 min"/><selection id="15" content="15 min"/><selection id="60" content="1 hr"/></input><action activationType="system" arguments="snooze" hint-inputId="snoozeTime" content=""/><action activationType="system" arguments="dismiss" content=""/></actions></toast>"#,
-        xml_escape(&task)
-    );
-
-    let doc = XmlDocument::new().map_err(|e| format!("XmlDocument::new failed: {e}"))?;
-    doc.LoadXml(&HSTRING::from(xml_str))
-        .map_err(|e| format!("LoadXml failed: {e}"))?;
-
-    let toast = ScheduledToastNotification::CreateScheduledToastNotification(
-        &doc,
-        DateTime { UniversalTime: ft },
-    )
-    .map_err(|e| format!("CreateScheduledToastNotification failed: {e}"))?;
-
-    let id = scheduled_toast_id(ft, &task);
-    toast
-        .SetId(&HSTRING::from(id))
-        .map_err(|e| format!("SetId failed: {e}"))?;
+    let (toast, title, task_clean) = build_scheduled_toast(ft, is_alarm, &task)?;
 
     let mut last_err = String::new();
     for aumid in AUMIDS {
         match ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(aumid)) {
             Ok(notifier) => match notifier.AddToSchedule(&toast) {
-                Ok(()) => return Ok(format!("{title}: {task}")),
+                Ok(()) => return Ok(format!("{title}: {task_clean}")),
                 Err(e) => last_err = format!("AddToSchedule ({aumid}): {e}"),
             },
             Err(e) => last_err = format!("CreateToastNotifierWithId ({aumid}): {e}"),
@@ -1037,14 +1076,35 @@ mod tests {
     }
 
     #[test]
-    fn scheduled_toast_id_is_16_chars_and_distinct_per_task() {
+    fn scheduled_toast_id_fits_winrt_15_char_limit_and_is_distinct() {
         let id1 = scheduled_toast_id(134_000_000_000_000_000, "take pills");
         let id2 = scheduled_toast_id(134_000_000_000_000_000, "call mom");
-        assert_eq!(id1.len(), 16);
-        assert_eq!(id2.len(), 16);
-        assert!(id1.starts_with("ta"));
-        assert!(id2.starts_with("ta"));
+        let id3 = scheduled_toast_id(134_000_000_000_000_001, "take pills");
+        for id in [&id1, &id2, &id3] {
+            assert_eq!(id.len(), 15);
+            assert!(id.len() <= MAX_SCHEDULED_TOAST_ID_LEN);
+            assert!(id.starts_with("ta"));
+            assert!(id.bytes().all(|b| b.is_ascii_alphanumeric()));
+        }
         assert_ne!(id1, id2);
+        assert_ne!(id1, id3);
+    }
+
+    #[test]
+    fn build_scheduled_toast_sets_id_without_winrt_error() {
+        let future_ft = current_utc_filetime_100ns() + 600 * TICKS_PER_SEC;
+        let (alarm, alarm_title, alarm_task) =
+            build_scheduled_toast(future_ft, true, "alarm").expect("alarm toast should build");
+        assert_eq!(alarm_title, "Alarm");
+        assert_eq!(alarm_task, "alarm");
+        assert!(alarm.Id().unwrap().to_string().len() <= MAX_SCHEDULED_TOAST_ID_LEN);
+
+        let (rem, rem_title, rem_task) =
+            build_scheduled_toast(0, false, "   ").expect("reminder toast with empty task & past ft should build");
+        assert_eq!(rem_title, "Reminder");
+        assert_eq!(rem_task, "Reminder");
+        assert!(rem.Id().unwrap().to_string().len() <= MAX_SCHEDULED_TOAST_ID_LEN);
+        assert!(rem.DeliveryTime().unwrap().UniversalTime > current_utc_filetime_100ns());
     }
 
     #[test]

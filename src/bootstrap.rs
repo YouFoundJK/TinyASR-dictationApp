@@ -145,7 +145,7 @@ fn download_and_unzip(models_dir: &Path, remote_name: &str, local_name: &str) ->
 /// Ensures `models_dir` is ready to run:
 /// 1. Auto-decompresses any `.tzf.gz`, `silero_vad.onnx.gz`, or `tinylid.bin.gz` already in `models_dir`.
 /// 2. Auto-downloads `silero_vad.onnx` if missing.
-/// 3. Auto-downloads `en-ru-uk.tzf` (English) if no `.tzf` model is present.
+/// 3. Auto-downloads `en.tzf` (English) if no `.tzf` model is present.
 /// 4. Auto-downloads `tinylid.bin` if multiple `.tzf` packs are present and it is missing.
 pub fn bootstrap_models(models_dir: &Path) -> Result<(), String> {
     fs::create_dir_all(models_dir)
@@ -159,7 +159,7 @@ pub fn bootstrap_models(models_dir: &Path) -> Result<(), String> {
     }
 
     if discover_model_packs(models_dir).is_empty() {
-        download_and_unzip(models_dir, "en-ru-uk.tzf.gz", "en-ru-uk.tzf")?;
+        download_and_unzip(models_dir, "en.tzf.gz", "en.tzf")?;
     }
 
     let pack_count = discover_model_packs(models_dir).len();

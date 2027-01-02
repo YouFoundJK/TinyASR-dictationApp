@@ -486,7 +486,8 @@ fn strip_alarm_scaffolding(tokens: &[&str], fallback: &str) -> String {
                     prev,
                     "set" | "add" | "create" | "make" | "put" | "start" | "schedule" | "a" | "an"
                         | "me" | "my" | "the"
-                ) {
+                ) || (prev == "up" && back > 0 && tokens[back - 1] == "set")
+                {
                     skip[back] = true;
                 } else {
                     break;

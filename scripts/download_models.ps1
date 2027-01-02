@@ -1,5 +1,5 @@
 param(
-    [string[]]$Packs = @("en-ru-uk"),
+    [string[]]$Packs = @("en"),
     [switch]$WithLid,
     [string]$ModelsDir = (Join-Path (Split-Path -Parent $PSScriptRoot) "models")
 )
@@ -70,7 +70,7 @@ Write-Host "Downloading TinyASR models to: $ModelsDir"
 # Always fetch Silero VAD (required for speech segmentation)
 Download-And-Unzip -Remote "silero_vad.onnx.gz" -Local "silero_vad.onnx"
 
-# Normalize comma-separated pack arguments (e.g. -Packs "en-ru-uk,fr-de")
+# Normalize comma-separated pack arguments (e.g. -Packs "en,fr-de")
 $normalizedPacks = @()
 foreach ($entry in $Packs) {
     foreach ($part in ($entry -split ',')) {
@@ -95,4 +95,4 @@ Write-Host ""
 Write-Host "Models ready in $ModelsDir"
 Get-ChildItem $ModelsDir | Select-Object Name, @{Name="SizeMiB"; Expression={[Math]::Round($_.Length / 1MB, 2)}} | Format-Table -AutoSize
 Write-Host "Tip: To add more languages later, re-run with e.g.:"
-Write-Host "  .\scripts\download_models.ps1 -Packs en-ru-uk,fr-de,ja -WithLid"
+Write-Host "  .\scripts\download_models.ps1 -Packs en,fr-de,ja -WithLid"
